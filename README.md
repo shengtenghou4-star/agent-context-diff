@@ -10,7 +10,7 @@ Run the v0.2.0 release from your project with Node.js 22+, Git, and a Codex CLI 
 npm exec --yes --package="https://github.com/shengtenghou4-star/agent-context-diff/releases/download/v0.2.0/agent-context-diff-0.2.0.tgz" -- agent-context-diff explain "Run the API smoke test."
 ```
 
-For the v0.3.0 configuration comparison and empty override diagnosis, run `node cli.mjs` from a v0.3.0 source checkout and pass `--from /path/to/repo`.
+For configuration comparison, empty overrides, and custom instruction filenames, run `node cli.mjs` from a v0.4.0 source checkout and pass `--from /path/to/repo`.
 
 ## Real run
 
@@ -24,11 +24,11 @@ Start codex-rs/tui/src/ui_tree · rule present
   codex-rs/tui/src/ui_tree/AGENTS.md:20 · loaded from this start
 ```
 
-The [full recording](demo.txt) also shows the same line disappearing under a 128-byte instruction limit. It was captured with Codex CLI 0.171.0 on Windows.
+The [full recording](demo.txt) also shows the same line disappearing under a 128-byte instruction limit and a custom-root preview resolving a rule to `TEAM_GUIDE.md:2`. It was captured with Codex CLI 0.171.0 on Windows.
 
 ## Commands
 
-`explain` searches the available tracked and unignored `AGENTS.md` and `AGENTS.override.md` files in the Git project. Outside Git it checks files in the starting directory. It returns exit code 2 if the text is missing from the start, including when it verifies an alternative.
+`explain` checks the startup directory chain and searches tracked and unignored instruction files under the resolved root when that root is in Git. Its file list comes from the effective Codex configuration at the starting directory. It returns exit code 2 if the text is missing from the start, including when it verifies an alternative.
 
 If a rule is missing and there is an empty or whitespace-only `AGENTS.override.md` next to it, `explain` identifies the override. Move the override aside and rerun the command to verify whether it was masking the rule. [Codex issue #54755](https://github.com/openai/codex/issues/54755)
 
@@ -52,6 +52,6 @@ With `--require`, exit code 2 means the text is missing on the right. All comman
 
 The tool uses Codex's local startup preview and defaults to a temporary, empty Codex home. In current-configuration mode it measures project instructions separately from personal instructions. Both modes report rule presence, paths, and byte counts without printing the raw prompt or calling a model. [Codex preview command](https://learn.chatgpt.com/docs/developer-commands?surface=cli#codex-debug-prompt-input) · [Nested instruction discussion](https://github.com/openai/codex/issues/12115)
 
-The file trace matches visible text to `AGENTS.override.md` and `AGENTS.md` within the Git root, or within the starting directory outside Git. Codex can include rules from custom fallback filenames or project root markers outside that scan. Those rules still count as present when their text appears in the project preview, and unmatched text is shown as unattributed bytes.
+The file trace reads effective settings from Codex's local app server. It follows local project root markers, uses configured fallback filenames, and checks which candidate won in each directory. `config-diff` displays both roots and their instruction paths relative to the same directory. When the app server can't provide the settings, the report labels the standard-filename scan and still checks the native preview. Unmatched text is shown as unattributed bytes. [Codex configuration docs](https://learn.chatgpt.com/docs/config-file/config-advanced) · [App server config API](https://learn.chatgpt.com/docs/app-server)
 
 Run the native CLI regression test with `npm test`.

@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-import { execFile } from "node:child_process"
+import { execFile, spawn } from "node:child_process"
 import { createHash } from "node:crypto"
 import { mkdtemp, readFile, realpath, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { basename, delimiter, dirname, join, relative, resolve, sep } from "node:path"
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { createInterface } from "node:readline"
 import { parseArgs, promisify } from "node:util"
 
 const usage = `Compare project instructions in two native Codex startup previews.
@@ -27,6 +28,7 @@ const instructionHeader = /^# AGENTS\.md instructions( for [^\r\n]+)?\r?\n\r?\n<
 const closeInstructions = /\r?\n<\/INSTRUCTIONS>$/
 const projectSeparator = "\n\n--- project-doc ---\n\n"
 const normalizedLines = (text) => text.replaceAll("\r\n", "\n")
+const relativePath = (root, path) => relative(root, path).split(sep).join("/") || "."
 
 async function fileInfo(path) {
   try {
@@ -70,6 +72,78 @@ async function gitRoot(cwd) {
   }
 }
 
+async function readConfig(launcher, cwd, codexHome) {
+  const child = spawn(launcher[0], [...launcher.slice(1), "app-server", "--listen", "stdio://"], {
+    cwd, env: codexHome ? { ...process.env, CODEX_HOME: codexHome } : process.env,
+    stdio: ["pipe", "pipe", "ignore"], windowsHide: true,
+  })
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
+  const timer = setTimeout(() => {
+    child.stdin.destroy()
+    child.kill()
+    lines.close()
+  }, 7_000)
+  child.on("error", () => lines.close())
+  child.stdin.on("error", () => lines.close())
+
+  const send = (message) => child.stdin.write(JSON.stringify(message) + "\n")
+  send({ id: 1, method: "initialize", params: { clientInfo: { name: "agent-context-diff", version: "0.4.0" } } })
+  try {
+    for await (const line of lines) {
+      const message = JSON.parse(line)
+      if (message.id === 1 && message.result) {
+        send({ method: "initialized" })
+        send({ id: 2, method: "config/read", params: { cwd, includeLayers: true } })
+      } else if (message.id === 2) {
+        return message.result?.config ? message.result : null
+      } else if (message.id === 1) {
+        break
+      }
+    }
+  } catch {
+    return null
+  } finally {
+    lines.close()
+    child.stdin.end()
+    clearTimeout(timer)
+    child.unref()
+    child.stdout.unref?.()
+  }
+  return null
+}
+
+function localName(value) {
+  return typeof value === "string" && value !== "" && value !== "." && value !== ".." && !/[\/\0]/.test(value) &&
+    (process.platform !== "win32" || !/[\\:]/.test(value))
+}
+
+async function markerRoot(cwd, markers) {
+  if (markers.length) {
+    for (let directory = cwd; ; directory = dirname(directory)) {
+      const stats = await Promise.all(markers.map((marker) => fileInfo(resolve(directory, marker)).catch(() => null)))
+      if (stats.some(Boolean)) return directory
+      if (directory === dirname(directory)) break
+    }
+  }
+  return cwd
+}
+
+async function projectContext(launcher, input, codexHome, maxBytes) {
+  const cwd = await directoryOf(input)
+  const result = await readConfig(launcher, cwd, codexHome)
+  if (!result) return { cwd, root: await gitRoot(cwd), names: documentNames, budget: maxBytes, resolvedConfig: false }
+  // Codex resolves root markers before applying the project-scoped layers.
+  const configuredMarkers = result.layers?.find((layer) => layer.name?.type !== "project" &&
+    !layer.disabledReason && Object.hasOwn(layer.config ?? {}, "project_root_markers"))?.config.project_root_markers
+  const markers = Array.isArray(configuredMarkers) ? configuredMarkers : [".git"]
+  const localMarkers = markers.filter((marker) => typeof marker === "string" && !marker.includes("\0") &&
+    (process.platform !== "win32" || (!/^[\\/]{2}/.test(marker) && (!/^[a-z]:/i.test(marker) || isAbsolute(marker)))))
+  const root = await markerRoot(cwd, localMarkers)
+  const fallbacks = result.config.project_doc_fallback_filenames
+  const names = [...new Set([...documentNames, ...(Array.isArray(fallbacks) ? fallbacks.filter(localName) : [])])]
+  return { cwd, root, names, budget: maxBytes ?? result.config.project_doc_max_bytes ?? 32 * 1024, resolvedConfig: true }
+}
+
 function extractInstructions(stdout) {
   let messages
   try {
@@ -94,7 +168,7 @@ function extractInstructions(stdout) {
   return { project: project.join(documentSeparator), global: global.join(documentSeparator) }
 }
 
-async function readDocuments(root, cwd) {
+async function readDocuments({ root, cwd, names }, base) {
   const folders = [root]
   const child = relative(root, cwd)
   if (child) {
@@ -102,14 +176,15 @@ async function readDocuments(root, cwd) {
   }
   const documents = []
   for (const directory of folders) {
-    for (const name of documentNames) {
+    let selectedPath
+    for (const name of names) {
       const file = join(directory, name)
-      if (!(await fileInfo(file))?.isFile()) continue
-      const source = await readFile(file, "utf8")
-      const emptyOverride = name === "AGENTS.override.md" && !source.trim()
-      if (emptyOverride || source.trim()) {
-        documents.push({ path: relative(root, file).split(sep).join("/"), source, emptyOverride })
-      }
+      const info = await fileInfo(file)
+      if (!info?.isFile()) continue
+      const path = relativePath(base, file)
+      const source = selectedPath ? "" : await readFile(file, "utf8")
+      documents.push({ path, source, fileBytes: info.size, blockedBy: selectedPath })
+      selectedPath ??= path
     }
   }
   return documents
@@ -118,20 +193,21 @@ async function readDocuments(root, cwd) {
 function attribute(projectText, documents, required) {
   let pending = projectText
   const files = []
-  for (const { path, source, emptyOverride } of documents) {
+  for (const { path, source, fileBytes, blockedBy } of documents) {
     let loaded = ""
     let status = "absent"
-    if (!emptyOverride && (pending === source || pending.startsWith(source + documentSeparator))) {
+    const eligible = !blockedBy && source.trim() !== ""
+    if (eligible && (pending === source || pending.startsWith(source + documentSeparator))) {
       loaded = source
       status = "full"
       pending = pending.slice(source.length + documentSeparator.length)
-    } else if (!emptyOverride && pending && source.startsWith(pending)) {
+    } else if (eligible && pending && source.startsWith(pending)) {
       loaded = pending
       status = "partial"
       pending = ""
     }
-    files.push({ path, status, loadedBytes: Buffer.byteLength(loaded), fileBytes: Buffer.byteLength(source),
-      ...(emptyOverride && { empty: true }),
+    files.push({ path, status, loadedBytes: Buffer.byteLength(loaded), fileBytes,
+      ...(blockedBy ? { blockedBy } : !eligible && { empty: true }),
       ...(loaded && { fingerprint: createHash("sha256").update(loaded).digest("hex") }),
       ...(required !== undefined && { requiredPresent: normalizedLines(loaded).includes(required) }) })
   }
@@ -155,9 +231,8 @@ async function previewInstructions(launcher, cwd, codexHome, maxBytes) {
   return extractInstructions(stdout)
 }
 
-async function inspect(launcher, input, codexHome, maxBytes, required) {
-  const cwd = await directoryOf(input)
-  const root = await gitRoot(cwd)
+async function inspect(launcher, context, codexHome, maxBytes, required, base = context.root) {
+  const { cwd, root, budget, resolvedConfig } = context
   let { project: projectText } = await previewInstructions(launcher, cwd, codexHome, maxBytes)
   if (!codexHome && projectText) {
     const baseline = await previewInstructions(launcher, cwd, codexHome, 0)
@@ -167,17 +242,18 @@ async function inspect(launcher, input, codexHome, maxBytes, required) {
     }
     if (baseline.global) projectText = projectText.slice(prefix.length)
   }
-  const matched = attribute(projectText, await readDocuments(root, cwd), required)
+  const matched = attribute(projectText, await readDocuments(context, base), required)
   return {
-    directory: relative(root, cwd).split(sep).join("/") || ".", projectBytes: Buffer.byteLength(projectText), ...matched,
+    directory: relativePath(base, cwd), projectRoot: relativePath(base, root), budget, resolvedConfig,
+    projectBytes: Buffer.byteLength(projectText), ...matched,
     ...(required !== undefined && { requiredPresent: normalizedLines(projectText).includes(required) }),
   }
 }
 
-async function findRule(root, required, startFiles) {
+async function findRule({ root, names }, required, startFiles) {
   let paths
   try {
-    const patterns = documentNames.map((name) => `:(glob)**/${name}`)
+    const patterns = names.map((name) => `:(glob)**/${name.replace(/[\\*?[\]]/g, "\\$&")}`)
     const { stdout } = await execFileAsync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", ...patterns], {
       cwd: root, windowsHide: true, timeout: 5_000,
     })
@@ -186,7 +262,7 @@ async function findRule(root, required, startFiles) {
     if (typeof error.stderr !== "string" || !/not a git repository/i.test(error.stderr)) {
       throw new Error("Unable to list the project's instruction files.")
     }
-    paths = documentNames
+    paths = names
   }
   const matches = []
   for (const path of [...new Set([...paths, ...startFiles.map(({ path }) => path)])].sort()) {
@@ -200,10 +276,10 @@ async function findRule(root, required, startFiles) {
 }
 
 async function explain(launcher, input, codexHome, maxBytes, required) {
-  const cwd = await directoryOf(input)
-  const root = await gitRoot(cwd)
-  const start = await inspect(launcher, cwd, codexHome, maxBytes, required)
-  const matches = await findRule(root, required, start.files)
+  const context = await projectContext(launcher, input, codexHome, maxBytes)
+  const { root } = context
+  const start = await inspect(launcher, context, codexHome, maxBytes, required)
+  const matches = await findRule(context, required, start.files)
   const previews = new Map([[start.directory, start]])
   const findings = []
 
@@ -215,41 +291,40 @@ async function explain(launcher, input, codexHome, maxBytes, required) {
     const directory = dirname(match.path).split(sep).join("/")
     let preview = previews.get(directory)
     if (!preview) {
-      preview = await inspect(launcher, join(root, directory), codexHome, maxBytes, required)
+      const alternative = await projectContext(launcher, join(root, directory), codexHome, maxBytes)
+      preview = await inspect(launcher, alternative, codexHome, maxBytes, required, root)
       previews.set(directory, preview)
     }
     const fileIndex = preview.files.findIndex(({ path }) => path === match.path)
     const file = preview.files[fileIndex]
-    const overridePath = join(directory, "AGENTS.override.md").split(sep).join("/")
-    const override = basename(match.path) === "AGENTS.md" && preview.files.find(
-      ({ path }) => path === overridePath,
-    )
+    const override = file?.blockedBy && preview.files.find(({ path }) => path === file.blockedBy)
     if (file?.requiredPresent) findings.push({ ...match, reason: "other-directory", directory })
     else if (override?.loadedBytes) findings.push({ ...match, reason: "overridden", by: override.path })
     else if (file?.status === "partial") findings.push({ ...match, reason: "truncated", loadedBytes: file.loadedBytes, fileBytes: file.fileBytes })
-    else if (maxBytes === 0) findings.push({ ...match, reason: "zero-budget" })
+    else if (preview.budget === 0) findings.push({ ...match, reason: "zero-budget" })
     else {
       const earlier = fileIndex > 0 ? preview.files.slice(0, fileIndex) : []
       const exhausted = earlier.some(({ status }) => status === "partial") ||
-        (maxBytes !== null && earlier.reduce((sum, { loadedBytes }) => sum + loadedBytes, 0) >= maxBytes)
+        (preview.budget !== null && earlier.reduce((sum, { loadedBytes }) => sum + loadedBytes, 0) >= preview.budget)
       if (exhausted) findings.push({ ...match, reason: "budget-exhausted" })
       else if (override?.empty) findings.push({ ...match, reason: "empty-override", by: override.path })
       else findings.push({ ...match, reason: "not-loaded" })
     }
   }
   return { version: 1, preview: codexHome ? "codex-clean-start" : "codex-current-config",
-    start: start.directory, present: start.requiredPresent, findings }
+    start: start.directory, present: start.requiredPresent, resolvedConfig: start.resolvedConfig, findings }
 }
 
 function printExplanation(report) {
   if (report.preview === "codex-current-config") console.log("Using current Codex configuration")
   console.log(`Start ${report.start} · rule ${report.present ? "present" : "missing"}`)
+  if (!report.resolvedConfig) console.log("  Effective Codex configuration unavailable · source scan uses standard filenames")
   for (const { path, line, reason, directory, by, loadedBytes, fileBytes } of report.findings) {
     const detail = {
       visible: "loaded from this start",
       "other-directory": `verified when starting in ${directory}`,
       overridden: `shadowed by ${by}`,
-      "empty-override": `empty override ${by} can block this rule · move it aside and rerun to check`,
+      "empty-override": `empty ${by?.endsWith("AGENTS.override.md") ? "override" : "instruction file"} ${by} can block this rule · move it aside and rerun to check`,
       truncated: `outside the loaded ${loadedBytes}/${fileBytes} bytes`,
       "zero-budget": "project instruction budget is zero",
       "budget-exhausted": "earlier instruction files used the available byte budget",
@@ -276,11 +351,13 @@ function print(report) {
   const labels = report.preview === "codex-config-diff" ? ["Clean Codex home", "Current Codex home"] : ["Left", "Right"]
   if (report.preview === "codex-current-config") console.log("Using current Codex configuration")
   for (const [label, snapshot] of [[labels[0], report.left], [labels[1], report.right]]) {
-    console.log(`${label} ${snapshot.directory} · ${snapshot.projectBytes} bytes of project instructions`)
+    console.log(`${label} ${snapshot.directory} · project root ${snapshot.projectRoot} · ${snapshot.projectBytes} bytes of project instructions`)
     for (const file of snapshot.files) {
       const size = file.loadedBytes ? ` · ${file.loadedBytes}/${file.fileBytes} bytes` : ""
-      console.log(`  ${file.status.padEnd(7)} ${file.path}${file.empty ? " · empty override" : size}`)
+      const detail = file.blockedBy ? ` · shadowed by ${file.blockedBy}` : file.empty ? " · empty file" : size
+      console.log(`  ${file.status.padEnd(7)} ${file.path}${detail}`)
     }
+    if (!snapshot.resolvedConfig) console.log("  Effective Codex configuration unavailable · source scan uses standard filenames")
     if (snapshot.unattributedBytes) console.log(`  ${snapshot.unattributedBytes} preview bytes could not be matched to an on-disk file`)
     if (snapshot.requiredPresent !== undefined) console.log(`  Required text ${snapshot.requiredPresent ? "present" : "missing"}`)
   }
@@ -328,8 +405,13 @@ async function main() {
     const requirement = comparingConfig ? positionals[1] : values.require
     const required = requirement === undefined ? undefined : normalizedLines(requirement)
     const start = values.from ?? "."
-    const left = await inspect(launcher, comparingConfig ? start : positionals[0], codexHome, maxBytes, required)
-    const right = await inspect(launcher, comparingConfig ? start : positionals[1], comparingConfig ? undefined : codexHome, maxBytes, required)
+    const rightHome = comparingConfig ? undefined : codexHome
+    const leftContext = await projectContext(launcher, comparingConfig ? start : positionals[0], codexHome, maxBytes)
+    const rightContext = await projectContext(launcher, comparingConfig ? start : positionals[1], rightHome, maxBytes)
+    // Both roots contain the same start, so the shorter root is their common ancestor.
+    const base = comparingConfig ? [leftContext.root, rightContext.root].sort((a, b) => a.length - b.length)[0] : undefined
+    const left = await inspect(launcher, leftContext, codexHome, maxBytes, required, base)
+    const right = await inspect(launcher, rightContext, rightHome, maxBytes, required, base)
     const preview = comparingConfig ? "codex-config-diff" : codexHome ? "codex-clean-start" : "codex-current-config"
     const report = { version: 1, preview, left, right, changes: changesBetween(left, right) }
     if (values.json) console.log(JSON.stringify(report, null, 2))

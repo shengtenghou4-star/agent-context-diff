@@ -44,3 +44,24 @@ Start . · rule missing
 Explain after moving the override aside [exit 0]
 Start . · rule present
   AGENTS.md:2 · loaded from this start
+
+Agent Context Diff 0.4.0
+Recorded native preview with Codex CLI 0.171.0 on Windows
+Temporary project outside Git with root marker config/.codex-root
+The current configuration adds TEAM_GUIDE.md as a fallback filename.
+Rule Run the parent directory check.
+
+Compare current and clean Codex homes from api/ [exit 0]
+Clean Codex home api · project root api · 0 bytes of project instructions
+  Required text missing
+Current Codex home api · project root . · 43 bytes of project instructions
+  full    TEAM_GUIDE.md · 43/43 bytes
+  Required text present
+
+Project instruction changes
+  + TEAM_GUIDE.md
+
+Explain with the current configuration [exit 0]
+Using current Codex configuration
+Start api · rule present
+  TEAM_GUIDE.md:2 · loaded from this start

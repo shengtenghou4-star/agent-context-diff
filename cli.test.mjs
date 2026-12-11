@@ -143,21 +143,81 @@ test("compares the actual configuration without counting or printing global inst
   assert.equal(zero.report.right.requiredPresent, false)
 })
 
-test("the current preview reports text loaded via a custom project root marker", async (t) => {
+test("a custom root marker and fallback filename resolve to the exact file and line", async (t) => {
   const root = await fixture(t)
   const project = join(root, "project")
   const child = join(project, "api")
   const home = join(root, "codex-home")
   await Promise.all([mkdir(child, { recursive: true }), mkdir(home)])
+  await mkdir(join(project, "config"))
   const rule = "Run the parent directory check."
   await Promise.all([
-    writeFile(join(project, ".codex-root"), ""),
-    writeFile(join(project, "AGENTS.md"), rule + "\n\n--- project-doc ---\n\n"),
-    writeFile(join(home, "config.toml"), 'project_root_markers = [".git", ".codex-root"]\n'),
+    writeFile(join(project, "config", ".codex-root"), ""),
+    writeFile(join(project, "TEAM_GUIDE.md"), "API guide.\n" + rule + "\n\n--- project-doc ---\n\n"),
+    writeFile(join(home, "config.toml"),
+      'project_root_markers = [".git", "config/.codex-root"]\nproject_doc_fallback_filenames = ["TEAM_GUIDE.md"]\n'),
   ])
-  const { status, report } = await run(["config-diff", rule, "--from", child], { ...process.env, CODEX_HOME: home })
+  const env = { ...process.env, CODEX_HOME: home }
+  const { status, report } = await run(["config-diff", rule, "--from", child], env)
   assert.equal(status, 0)
   assert.equal(report.left.requiredPresent, false)
+  assert.equal(report.left.projectRoot, "api")
+  assert.equal(report.right.projectRoot, ".")
   assert.equal(report.right.requiredPresent, true)
-  assert.ok(report.right.unattributedBytes > 0)
+  assert.equal(report.right.unattributedBytes, 0)
+  assert.deepEqual(report.changes, [{ path: "TEAM_GUIDE.md", change: "added" }])
+  const explained = await run(["explain", rule, "--from", child, "--current-config"], env)
+  assert.deepEqual(explained.report.findings, [{ path: "TEAM_GUIDE.md", line: 2, reason: "visible" }])
+})
+
+test("a trusted repository configuration overrides user fallback filenames and budget", async (t) => {
+  const root = await fixture(t)
+  const project = join(root, "project")
+  const child = join(project, "api")
+  const projectConfig = join(project, ".codex")
+  const home = join(root, "codex-home")
+  await Promise.all([mkdir(child, { recursive: true }), mkdir(home)])
+  await mkdir(projectConfig)
+  execFileSync("git", ["init", "-q"], { cwd: project })
+  const rule = "Run the API compatibility test."
+  const topRule = "Repository-wide rule.\n"
+  await Promise.all([
+    writeFile(join(project, "AGENTS.md"), topRule),
+    writeFile(join(child, "LOCAL_GUIDE.md"), rule + "\n"),
+    writeFile(join(child, "TEAM_GUIDE.md"), "User fallback.\n"),
+    writeFile(join(home, "config.toml"),
+      'project_doc_fallback_filenames = ["TEAM_GUIDE.md"]\n[projects.' + JSON.stringify(project) + ']\ntrust_level = "trusted"\n'),
+    writeFile(join(projectConfig, "config.toml"),
+      'project_doc_fallback_filenames = ["LOCAL_GUIDE.md"]\nproject_doc_max_bytes = ' + Buffer.byteLength(topRule) + "\n"),
+  ])
+  const env = { ...process.env, CODEX_HOME: home }
+  const args = ["explain", rule, "--from", child, "--current-config"]
+  const exhausted = await run(args, env)
+  assert.equal(exhausted.status, 2)
+  assert.deepEqual(exhausted.report.findings, [{ path: "api/LOCAL_GUIDE.md", line: 1, reason: "budget-exhausted" }])
+  const visible = await run([...args, "--max-bytes", "1000"], env)
+  assert.equal(visible.status, 0)
+  assert.equal(visible.report.findings[0].reason, "visible")
+})
+
+test("a fallback blocked by AGENTS.md never receives credit for identical text loaded in a child", async (t) => {
+  const root = await fixture(t)
+  const project = join(root, "project")
+  const child = join(project, "api")
+  const home = join(root, "codex-home")
+  await Promise.all([mkdir(child, { recursive: true }), mkdir(home)])
+  execFileSync("git", ["init", "-q"], { cwd: project })
+  const rule = "Run the shared API check.\n"
+  await Promise.all([
+    writeFile(join(project, "AGENTS.md"), "Root instruction.\n"),
+    writeFile(join(project, "TEAM_GUIDE.md"), rule),
+    writeFile(join(child, "AGENTS.md"), rule),
+    writeFile(join(home, "config.toml"), 'project_doc_fallback_filenames = ["TEAM_GUIDE.md"]\n'),
+  ])
+  const env = { ...process.env, CODEX_HOME: home }
+  const marker = await run(["explain", rule.trim(), "--from", child, "--current-config"], env)
+  assert.deepEqual(marker.report.findings, [
+    { path: "TEAM_GUIDE.md", line: 1, reason: "overridden", by: "AGENTS.md" },
+    { path: "api/AGENTS.md", line: 1, reason: "visible" },
+  ])
 })
