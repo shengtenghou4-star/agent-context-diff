@@ -36,7 +36,24 @@ Both runs used Codex CLI 0.171.0 on Windows. The [full recording](demo.txt) also
 
 ## Commands
 
-Run `audit` from a v0.6.0 source checkout to inspect all instruction files along one startup path. It reports the file bytes loaded, the effective budget, and which files were truncated, empty, shadowed, or skipped when the budget ran out.
+Run `check` from a v0.7.0 source checkout to verify startup rules in CI or before changing instructions. Save a JSON manifest with named literal text assertions. Each `from` path is resolved relative to the manifest. Several rules that share a starting directory use the same preview.
+
+```json
+{
+  "checks": [
+    { "from": ".", "absent": { "API-only rule": "Run the API smoke test." } },
+    { "from": "packages/api", "present": { "API-only rule": "Run the API smoke test." } }
+  ]
+}
+```
+
+```sh
+node cli.mjs check instruction-checks.json --json
+```
+
+`check` exits 0 when every assertion passes, 2 for a rule mismatch, and 1 for an invalid manifest or preview error. Its report uses the assertion names from the manifest. It defaults to a clean Codex home and supports `--current-config` to check your usual configuration.
+
+Run `audit` to inspect all instruction files along one startup path. It reports the file bytes loaded, the effective budget, and which files were truncated, empty, shadowed, or skipped when the budget ran out.
 
 ```sh
 node cli.mjs audit --from /path/to/repo --current-config

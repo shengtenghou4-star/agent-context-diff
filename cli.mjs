@@ -13,11 +13,13 @@ Usage: agent-context-diff <left> <right> [--require <text>] [--current-config]
        agent-context-diff explain <text> [--from <path>] [--current-config] [--verify-budget]
        agent-context-diff config-diff <text> [--from <path>]
        agent-context-diff audit [--from <path>] [--current-config]
+       agent-context-diff check <manifest.json> [--current-config]
 Each position can be a directory or the path to an existing file.
 --require reports whether literal text reaches each preview and exits 2 if missing on the right.
 explain locates literal text in project instruction files and exits 2 if missing from the starting preview.
 config-diff compares a clean Codex home with your current home and exits 2 if the rule is missing with your configuration.
 audit lists the instruction files in one startup, including empty, shadowed, and truncated files.
+check evaluates a manifest of rules that should be present or absent and exits 2 on a mismatch.
 --current-config uses your current Codex home for both preview and source diagnostics.
 --max-bytes passes a project instruction budget to both probes, including zero.
 --verify-budget reruns the starting preview with a budget calculated for the missing rule.
@@ -92,7 +94,7 @@ async function readConfig(launcher, cwd, codexHome) {
   child.stdin.on("error", () => lines.close())
 
   const send = (message) => child.stdin.write(JSON.stringify(message) + "\n")
-  send({ id: 1, method: "initialize", params: { clientInfo: { name: "agent-context-diff", version: "0.6.0" } } })
+  send({ id: 1, method: "initialize", params: { clientInfo: { name: "agent-context-diff", version: "0.7.0" } } })
   try {
     for await (const line of lines) {
       const message = JSON.parse(line)
@@ -299,8 +301,7 @@ async function previewInstructions(launcher, cwd, codexHome, maxBytes) {
   return extractInstructions(stdout)
 }
 
-async function inspect(launcher, context, codexHome, maxBytes, required, base = context.root) {
-  const { cwd, root, budget, resolvedConfig, trust } = context
+async function previewProjectText(launcher, cwd, codexHome, maxBytes) {
   let { project: projectText } = await previewInstructions(launcher, cwd, codexHome, maxBytes)
   if (!codexHome && projectText) {
     const baseline = await previewInstructions(launcher, cwd, codexHome, 0)
@@ -310,6 +311,12 @@ async function inspect(launcher, context, codexHome, maxBytes, required, base = 
     }
     if (baseline.global) projectText = projectText.slice(prefix.length)
   }
+  return projectText
+}
+
+async function inspect(launcher, context, codexHome, maxBytes, required, base = context.root) {
+  const { cwd, root, budget, resolvedConfig, trust } = context
+  const projectText = await previewProjectText(launcher, cwd, codexHome, maxBytes)
   const blockedByTrust = trust?.level === "untrusted" && projectText === ""
   const matched = attribute(projectText, await readDocuments(context, base), required, budget, blockedByTrust)
   return {
@@ -318,6 +325,93 @@ async function inspect(launcher, context, codexHome, maxBytes, required, base = 
     ...(trust && { trust: { ...trust, blockedByTrust } }),
     ...(required !== undefined && { requiredPresent: normalizedLines(projectText).includes(required) }),
   }
+}
+
+function jsonObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+async function readChecks(input) {
+  const manifestPath = await realpath(input)
+  const file = await readFile(manifestPath, "utf8")
+  let manifest
+  try {
+    manifest = JSON.parse(file.replace(/^\uFEFF/, ""))
+  } catch {
+    throw new Error("The check manifest must contain valid JSON.")
+  }
+  if (!jsonObject(manifest) || Object.keys(manifest).length !== 1 ||
+    !Array.isArray(manifest.checks) || !manifest.checks.length) {
+    throw new Error("The check manifest must contain a nonempty checks array.")
+  }
+
+  const checks = []
+  for (const [index, entry] of manifest.checks.entries()) {
+    const label = `Check ${index + 1}`
+    if (!jsonObject(entry) || Object.keys(entry).some((key) => !["from", "present", "absent"].includes(key))) {
+      throw new Error(`${label} must use the from, present, and absent fields.`)
+    }
+    const from = entry.from === undefined ? "." : entry.from
+    if (typeof from !== "string" || !from.trim()) throw new Error(`${label} must specify a valid from path.`)
+
+    const rules = []
+    for (const expected of ["present", "absent"]) {
+      const assertions = entry[expected]
+      if (assertions === undefined) continue
+      if (!jsonObject(assertions)) throw new Error(`${label} must give ${expected} rules as an object of names and literal text.`)
+      for (const [name, text] of Object.entries(assertions)) {
+        if (!name.trim() || typeof text !== "string" || !text.trim()) {
+          throw new Error(`${label} must give each ${expected} rule a nonempty name and literal text.`)
+        }
+        rules.push({ name, expected, text: normalizedLines(text) })
+      }
+    }
+    if (!rules.length) throw new Error(`${label} must define at least one present or absent rule.`)
+    const cwd = await directoryOf(resolve(dirname(manifestPath), from)).catch(() => {
+      throw new Error(`${label} could not open the starting path ${JSON.stringify(from)}.`)
+    })
+    checks.push({ from, cwd, rules })
+  }
+  return checks
+}
+
+async function checkManifest(launcher, input, codexHome, maxBytes) {
+  const manifest = await readChecks(input)
+  const previews = new Map()
+  const checks = []
+  const errors = []
+
+  for (const { from, cwd, rules } of manifest) {
+    if (!previews.has(cwd)) {
+      try {
+        const text = await previewProjectText(launcher, cwd, codexHome, maxBytes)
+        previews.set(cwd, normalizedLines(text))
+      } catch (error) {
+        previews.set(cwd, null)
+        errors.push({ from, message: error.message })
+      }
+    }
+    const preview = previews.get(cwd)
+    if (preview === null) continue
+    for (const { name, expected, text } of rules) {
+      const actual = preview.includes(text) ? "present" : "absent"
+      checks.push({ from, name, expected, actual, passed: actual === expected })
+    }
+  }
+  return {
+    version: 1, preview: codexHome ? "codex-clean-start" : "codex-current-config",
+    directories: previews.size, total: manifest.reduce((sum, { rules }) => sum + rules.length, 0),
+    passed: checks.filter(({ passed }) => passed).length, checks, errors,
+  }
+}
+
+function printChecks(report) {
+  for (const { from, name, expected, actual, passed } of report.checks) {
+    const outcome = passed ? actual : `expected ${expected}, observed ${actual}`
+    console.log(`${passed ? "PASS" : "FAIL"} ${from} · ${name} · ${outcome}`)
+  }
+  for (const { from, message } of report.errors) console.log(`ERROR ${from} · ${message}`)
+  console.log(`${report.passed}/${report.total} checks passed across ${report.directories} startup paths`)
 }
 
 async function findRule({ root, names }, required, startFiles) {
@@ -511,12 +605,13 @@ async function main() {
   }
   const explaining = positionals[0] === "explain"
   const auditing = positionals[0] === "audit"
+  const checking = positionals[0] === "check"
   const comparingConfig = positionals[0] === "config-diff"
   if (values["verify-budget"] && !explaining) throw new Error("--verify-budget is available with explain.")
   if (positionals.length !== (auditing ? 1 : 2)) throw new Error(usage)
-  if (explaining || comparingConfig || auditing) {
+  if (explaining || comparingConfig || auditing || checking) {
     if (values.require !== undefined || (!auditing && !positionals[1].trim()) ||
-      (comparingConfig && values["current-config"])) throw new Error(usage)
+      (comparingConfig && values["current-config"]) || (checking && values.from !== undefined)) throw new Error(usage)
   } else if (values.require === "" || values.from !== undefined) {
     throw new Error(usage)
   }
@@ -534,6 +629,13 @@ async function main() {
   }
   try {
     const start = values.from ?? "."
+    if (checking) {
+      const report = await checkManifest(launcher, positionals[1], codexHome, maxBytes)
+      if (values.json) console.log(JSON.stringify(report, null, 2))
+      else printChecks(report)
+      if (report.errors.length) return 1
+      return report.passed === report.total ? 0 : 2
+    }
     if (auditing) {
       const context = await projectContext(launcher, start, codexHome, maxBytes)
       const snapshot = await inspect(launcher, context, codexHome, maxBytes)

@@ -109,3 +109,20 @@ Audit from api/ with a more specific trusted entry for that directory
 Current Codex configuration · start api · project root .
 28/32768 instruction file bytes loaded
   full    AGENTS.md · 28/28 bytes
+
+Agent Context Diff 0.7.0
+Recorded native preview with Codex CLI 0.171.0 on Windows
+Project openai/codex at 50ee3c0e537f6b02f720cb90cfa6369841275239
+Rule just test -p codex-tui --lib ui_tree::visual_fixture_tests
+The check manifest expects the UI Tree rule absent at the repo root and present in the UI Tree directory.
+Startup paths below are shown relative to the repository.
+
+Default budget [exit 0]
+PASS . · UI Tree fixture test · absent
+PASS codex-rs/tui/src/ui_tree · UI Tree fixture test · present
+2/2 checks passed across 2 startup paths
+
+128-byte budget [exit 2]
+PASS . · UI Tree fixture test · absent
+FAIL codex-rs/tui/src/ui_tree · UI Tree fixture test · expected present, observed absent
+1/2 checks passed across 2 startup paths

@@ -10,10 +10,10 @@ const cli = fileURLToPath(new URL("./cli.mjs", import.meta.url))
 
 async function run(args, env = process.env) {
   const executable = process.env.AGENT_CONTEXT_DIFF_TEST_CODEX
-  const command = executable ? [cli, ...args, "--codex", executable] : [cli, ...args]
+  const command = executable && !args.includes("--codex") ? [cli, ...args, "--codex", executable] : [cli, ...args]
   return new Promise((resolve, reject) => {
     execFile(process.execPath, [...command, "--json"], { env, timeout: 60_000 }, (error, stdout, stderr) => {
-      if (error && error.code !== 2) return reject(new Error(stderr || error.message))
+      if (error && error.code !== 2 && !(error.code === 1 && stdout)) return reject(new Error(stderr || error.message))
       try {
         resolve({ status: error?.code ?? 0, report: JSON.parse(stdout) })
       } catch (parseError) {
@@ -316,4 +316,63 @@ test("an explicit untrusted project is distinguished from a byte limit and a cwd
   const loaded = await run(["audit", ...args], env)
   assert.deepEqual(loaded.report.trust, { level: "trusted", key: child, blockedByTrust: false })
   assert.equal(loaded.report.files[0].status, "full")
+})
+
+test("a check manifest verifies rule scope and reports a regression after a byte cut", async (t) => {
+  const root = await fixture(t)
+  const project = join(root, "project")
+  const child = join(project, "api")
+  const ci = join(project, "ci")
+  const home = join(root, "codex-home")
+  await mkdir(project)
+  await Promise.all([mkdir(child), mkdir(ci), mkdir(home)])
+  execFileSync("git", ["init", "-q"], { cwd: project })
+  const shared = "Run shared tests."
+  const service = "Run private API contract checks."
+  const topFile = shared + "\r\n"
+  const manifest = join(ci, "instruction-checks.json")
+  const entry = {
+    checks: [
+      { from: "..", present: { shared }, absent: { "API scope": service } },
+      { from: "../api", present: { "API scope": service } },
+      { from: "../api/server.ts", present: { "shared rule from a file path": shared } },
+    ],
+  }
+  await Promise.all([
+    writeFile(join(project, "AGENTS.md"), topFile),
+    writeFile(join(child, "AGENTS.md"), service + "\n"),
+    writeFile(join(child, "server.ts"), ""),
+    writeFile(join(home, "AGENTS.md"), service + "\n"),
+    writeFile(manifest, "\uFEFF" + JSON.stringify(entry)),
+  ])
+  const env = { ...process.env, CODEX_HOME: home }
+  const args = ["check", manifest, "--current-config"]
+  const full = await run(args, env)
+  assert.equal(full.status, 0)
+  assert.equal(full.report.passed, 4)
+  assert.equal(full.report.total, 4)
+  assert.equal(full.report.directories, 2)
+  assert.equal(JSON.stringify(full.report).includes(service), false)
+
+  const limited = await run([...args, "--max-bytes", String(Buffer.byteLength(topFile))], env)
+  assert.equal(limited.status, 2)
+  assert.equal(limited.report.passed, 3)
+  assert.deepEqual(limited.report.checks.filter(({ passed }) => !passed), [{
+    from: "../api", name: "API scope", expected: "present", actual: "absent", passed: false,
+  }])
+})
+
+test("a failed native check cannot satisfy an absence assertion", async (t) => {
+  const root = await fixture(t)
+  const manifest = join(root, "instruction-checks.json")
+  await writeFile(manifest, JSON.stringify({ checks: [{ absent: { "private scope": "Internal check." } }] }))
+  const result = await run(["check", manifest, "--codex", join(root, "missing-codex")])
+  assert.equal(result.status, 1)
+  assert.equal(result.report.total, 1)
+  assert.equal(result.report.passed, 0)
+  assert.deepEqual(result.report.checks, [])
+  assert.equal(result.report.errors.length, 1)
+
+  await writeFile(manifest, JSON.stringify({ checks: [{ from: ".", present: ["Internal check."] }] }))
+  await assert.rejects(run(["check", manifest]), /must give present rules as an object/)
 })
