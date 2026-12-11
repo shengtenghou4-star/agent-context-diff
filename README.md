@@ -1,32 +1,41 @@
 # Agent Context Diff
 
-Find out why an `AGENTS.md` rule is missing from Codex's startup preview. Diagnose one rule from your usual starting directory, or check which rules are present or absent across directories in CI.
+See which project instructions reach Codex at startup. Diagnose a missing `AGENTS.md` rule, compare instructions across a checkout and a worktree, or check rule visibility in CI.
 
 ## Install and run
 
 Run this from the directory where you normally open Codex. Replace the quoted example with the exact line you expected Codex to load. You'll need Node.js 22+, Git, and a Codex CLI that supports `debug prompt-input`.
 
 ```sh
-npm exec --yes --package="https://github.com/shengtenghou4-star/agent-context-diff/releases/download/v0.7.0/agent-context-diff-0.7.0.tgz" -- agent-context-diff explain "Run the API smoke test." --current-config
+npm exec --yes --package="https://github.com/shengtenghou4-star/agent-context-diff/releases/download/v0.8.0/agent-context-diff-0.8.0.tgz" -- agent-context-diff explain "Run the API smoke test." --current-config
 ```
+
+## Receipt and handoff
+
+Replace the two paths with the directories where you would start Codex in your checkout and worktree. Save a receipt for each start, then compare the JSON files.
+
+```sh
+npm exec --yes --package="https://github.com/shengtenghou4-star/agent-context-diff/releases/download/v0.8.0/agent-context-diff-0.8.0.tgz" -- agent-context-diff receipt --from "/path/to/checkout" --current-config > checkout.json
+npm exec --yes --package="https://github.com/shengtenghou4-star/agent-context-diff/releases/download/v0.8.0/agent-context-diff-0.8.0.tgz" -- agent-context-diff receipt --from "/path/to/worktree" --current-config > worktree.json
+npm exec --yes --package="https://github.com/shengtenghou4-star/agent-context-diff/releases/download/v0.8.0/agent-context-diff-0.8.0.tgz" -- agent-context-diff handoff checkout.json worktree.json
+```
+
+A receipt records Git HEAD, instruction paths, loaded byte counts, and fingerprints of the visible text. It captures local edits and stores checkout-relative paths. Capture both sides with the same configuration mode. Fingerprints reflect the exact preview text, including line endings.
+
+`handoff` reads the two JSON files and reports added, removed, or changed instruction sources. It exits 0 when the captured project instructions and matched sources agree, 2 when they differ, and 1 for invalid receipts or an inconclusive comparison.
 
 ## Real run
 
-On OpenAI's Codex repository, the manifest expected the UI Tree fixture test rule to be absent at the repository root and present when starting in the UI Tree directory. Both checks passed with the default budget. Limiting the preview to 128 bytes caught the missing rule and returned exit code 2. [Source file](https://github.com/openai/codex/blob/50ee3c0e537f6b02f720cb90cfa6369841275239/codex-rs/tui/src/ui_tree/AGENTS.md)
+I captured receipts at two real revisions of the OpenAI Agents Python SDK before and after its `AGENTS.md` rewrite. The `uv run` check passed at both revisions. `handoff` reported that the same file went from partially loaded to fully loaded and exited 2. [The SDK change](https://github.com/openai/openai-agents-python/pull/5565)
 
 ```text
-Default budget [exit 0]
-PASS . · UI Tree fixture test · absent
-PASS codex-rs/tui/src/ui_tree · UI Tree fixture test · present
-2/2 checks passed across 2 startup paths
-
-128-byte budget [exit 2]
-PASS . · UI Tree fixture test · absent
-FAIL codex-rs/tui/src/ui_tree · UI Tree fixture test · expected present, observed absent
-1/2 checks passed across 2 startup paths
+Source . · project root . · Git 86bd29878b30 · clean Codex home
+Destination . · project root . · Git 27c75c5f9c5f · clean Codex home
+  ~ AGENTS.md · 32768/38241 bytes → 16627/16627 bytes
+Project startup instructions differ.
 ```
 
-Recorded with Codex CLI 0.171.0 on Windows. The [full recording](demo.txt) includes the file and line diagnosis, an empty override, and a verified fix for a byte limit.
+Recorded with Codex CLI 0.171.0 on Windows. Comparing the destination receipt with itself returned exit 0. The [full recording](demo.txt) also includes the Codex UI Tree CI checks and a verified fix for a byte limit.
 
 ## GitHub Actions
 
@@ -63,23 +72,11 @@ jobs:
         run: >-
           npm exec --yes
           --package=@openai/codex@0.171.0
-          --package=https://github.com/shengtenghou4-star/agent-context-diff/releases/download/v0.7.0/agent-context-diff-0.7.0.tgz
+          --package=https://github.com/shengtenghou4-star/agent-context-diff/releases/download/v0.8.0/agent-context-diff-0.8.0.tgz
           -- agent-context-diff check instruction-checks.json
 ```
 
 ## Commands
-
-`receipt` and `handoff` in the v0.8.0 source checkout compare the project instructions seen at two fresh starts. Save a JSON receipt in each checkout or environment, then compare the files offline.
-
-```sh
-node cli.mjs receipt --from /path/to/source --current-config > source.json
-node cli.mjs receipt --from /path/to/destination --current-config > destination.json
-node cli.mjs handoff source.json destination.json
-```
-
-Each receipt records Git HEAD, checkout-relative instruction paths, byte counts, and fingerprints of the startup text. It includes rules from the working tree, including local edits. The JSON omits instruction text and uses paths relative to the checkout or to the resolved project root outside Git. Capture both sides with the same configuration mode to compare how each environment starts.
-
-`handoff` exits 0 when the captured project instructions and matched sources agree, 2 when they differ, and 1 when the receipts are invalid or lack enough information to certify a match. The Git revision provides context even when the rules match. Fingerprints reflect the exact preview text, including line endings.
 
 `check` exits 0 when every assertion passes, 2 for a rule mismatch, and 1 for an invalid manifest or preview error. Its report uses the assertion names from the manifest. It defaults to a clean Codex home and supports `--current-config` to check your usual configuration.
 
