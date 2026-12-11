@@ -65,3 +65,24 @@ Explain with the current configuration [exit 0]
 Using current Codex configuration
 Start api · rule present
   TEAM_GUIDE.md:2 · loaded from this start
+
+Agent Context Diff 0.5.0
+Recorded native preview with Codex CLI 0.171.0 on Windows
+
+Audit from packages/api in a temporary Git project with project_doc_max_bytes = 4
+Current Codex configuration · start packages/api · project root .
+4/4 instruction file bytes loaded
+  partial AGENTS.md · 4/16 bytes
+  absent  packages/AGENTS.override.md · empty file
+  absent  packages/AGENTS.md · shadowed by packages/AGENTS.override.md
+  absent  packages/api/AGENTS.md · earlier files used the byte budget
+
+Explain the root rule 执行测试。 with the same budget [exit 2]
+Using current Codex configuration
+Start packages/api · rule missing
+  AGENTS.md:1 · outside the loaded 4/16 bytes
+
+Audit the OpenAI Codex UI Tree directory with --max-bytes 128
+Clean Codex home · start codex-rs/tui/src/ui_tree · project root .
+128/128 instruction file bytes loaded
+  partial codex-rs/tui/src/ui_tree/AGENTS.md · 128/3241 bytes

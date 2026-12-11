@@ -11,10 +11,12 @@ const usage = `Compare project instructions in two native Codex startup previews
 Usage: agent-context-diff <left> <right> [--require <text>] [--current-config]
        agent-context-diff explain <text> [--from <path>] [--current-config]
        agent-context-diff config-diff <text> [--from <path>]
+       agent-context-diff audit [--from <path>] [--current-config]
 Each position can be a directory or the path to an existing file.
 --require reports whether literal text reaches each preview and exits 2 if missing on the right.
 explain locates literal text in project instruction files and exits 2 if missing from the starting preview.
 config-diff compares a clean Codex home with your current home and exits 2 if the rule is missing with your configuration.
+audit lists the instruction files in one startup, including empty, shadowed, and truncated files.
 --current-config uses your current Codex home for both preview and source diagnostics.
 --max-bytes passes a project instruction budget to both probes, including zero.
 --json prints a machine-readable report.
@@ -29,6 +31,7 @@ const closeInstructions = /\r?\n<\/INSTRUCTIONS>$/
 const projectSeparator = "\n\n--- project-doc ---\n\n"
 const normalizedLines = (text) => text.replaceAll("\r\n", "\n")
 const relativePath = (root, path) => relative(root, path).split(sep).join("/") || "."
+const isBlank = (text) => !/[^\p{White_Space}]/u.test(text)
 
 async function fileInfo(path) {
   try {
@@ -87,7 +90,7 @@ async function readConfig(launcher, cwd, codexHome) {
   child.stdin.on("error", () => lines.close())
 
   const send = (message) => child.stdin.write(JSON.stringify(message) + "\n")
-  send({ id: 1, method: "initialize", params: { clientInfo: { name: "agent-context-diff", version: "0.4.0" } } })
+  send({ id: 1, method: "initialize", params: { clientInfo: { name: "agent-context-diff", version: "0.5.0" } } })
   try {
     for await (const line of lines) {
       const message = JSON.parse(line)
@@ -182,36 +185,57 @@ async function readDocuments({ root, cwd, names }, base) {
       const info = await fileInfo(file)
       if (!info?.isFile()) continue
       const path = relativePath(base, file)
-      const source = selectedPath ? "" : await readFile(file, "utf8")
-      documents.push({ path, source, fileBytes: info.size, blockedBy: selectedPath })
+      const source = selectedPath ? null : await readFile(file)
+      documents.push({ path, source, fileBytes: source?.length ?? info.size, blockedBy: selectedPath })
       selectedPath ??= path
     }
   }
   return documents
 }
 
-function attribute(projectText, documents, required) {
+function attribute(projectText, documents, required, budget) {
   let pending = projectText
+  let loadedDocumentBytes = 0
   const files = []
   for (const { path, source, fileBytes, blockedBy } of documents) {
+    const remaining = budget === null ? null : Math.max(0, budget - loadedDocumentBytes)
+    const bytes = source?.subarray(0, remaining ?? fileBytes)
+    // Codex truncates the byte buffer before decoding UTF-8.
+    const candidate = bytes?.toString("utf8") ?? ""
+    const blank = isBlank(candidate)
     let loaded = ""
+    let loadedBytes = 0
     let status = "absent"
-    const eligible = !blockedBy && source.trim() !== ""
-    if (eligible && (pending === source || pending.startsWith(source + documentSeparator))) {
-      loaded = source
-      status = "full"
-      pending = pending.slice(source.length + documentSeparator.length)
-    } else if (eligible && pending && source.startsWith(pending)) {
+    if (!blank && (pending === candidate || pending.startsWith(candidate + documentSeparator))) {
+      loaded = candidate
+      loadedBytes = bytes.length
+      status = loadedBytes === fileBytes ? "full" : "partial"
+      pending = pending.slice(candidate.length + documentSeparator.length)
+    } else if (!blank && remaining === null && pending && candidate.startsWith(pending)) {
       loaded = pending
+      loadedBytes = Buffer.byteLength(pending)
       status = "partial"
       pending = ""
     }
-    files.push({ path, status, loadedBytes: Buffer.byteLength(loaded), fileBytes,
-      ...(blockedBy ? { blockedBy } : !eligible && { empty: true }),
+    loadedDocumentBytes += loadedBytes
+    const empty = source && blank && (bytes.length === fileBytes || isBlank(source.toString("utf8")))
+    let reason
+    if (status === "absent") {
+      if (blockedBy) reason = "shadowed"
+      else if (empty) reason = "empty"
+      else if (budget === 0) reason = "zero-budget"
+      else if (remaining === 0) reason = "budget-exhausted"
+      else if (bytes.length < fileBytes && blank) reason = "blank-prefix"
+      else reason = "not-loaded"
+    }
+    files.push({ path, status, loadedBytes, fileBytes,
+      ...(reason && { reason }),
+      ...(blockedBy && { blockedBy }),
+      ...(empty && { empty: true }),
       ...(loaded && { fingerprint: createHash("sha256").update(loaded).digest("hex") }),
       ...(required !== undefined && { requiredPresent: normalizedLines(loaded).includes(required) }) })
   }
-  return { files, unattributedBytes: Buffer.byteLength(pending) }
+  return { files, loadedDocumentBytes, unattributedBytes: Buffer.byteLength(pending) }
 }
 
 async function previewInstructions(launcher, cwd, codexHome, maxBytes) {
@@ -242,7 +266,7 @@ async function inspect(launcher, context, codexHome, maxBytes, required, base = 
     }
     if (baseline.global) projectText = projectText.slice(prefix.length)
   }
-  const matched = attribute(projectText, await readDocuments(context, base), required)
+  const matched = attribute(projectText, await readDocuments(context, base), required, budget)
   return {
     directory: relativePath(base, cwd), projectRoot: relativePath(base, root), budget, resolvedConfig,
     projectBytes: Buffer.byteLength(projectText), ...matched,
@@ -302,6 +326,7 @@ async function explain(launcher, input, codexHome, maxBytes, required) {
     else if (override?.loadedBytes) findings.push({ ...match, reason: "overridden", by: override.path })
     else if (file?.status === "partial") findings.push({ ...match, reason: "truncated", loadedBytes: file.loadedBytes, fileBytes: file.fileBytes })
     else if (preview.budget === 0) findings.push({ ...match, reason: "zero-budget" })
+    else if (file?.reason === "blank-prefix") findings.push({ ...match, reason: "blank-prefix" })
     else {
       const earlier = fileIndex > 0 ? preview.files.slice(0, fileIndex) : []
       const exhausted = earlier.some(({ status }) => status === "partial") ||
@@ -328,6 +353,7 @@ function printExplanation(report) {
       truncated: `outside the loaded ${loadedBytes}/${fileBytes} bytes`,
       "zero-budget": "project instruction budget is zero",
       "budget-exhausted": "earlier instruction files used the available byte budget",
+      "blank-prefix": "the byte budget reaches only whitespace in this file",
       "not-loaded": "missing even when starting in the rule's directory",
     }[reason]
     console.log(`  ${path}:${line} · ${detail}`)
@@ -340,11 +366,40 @@ function changesBetween(left, right) {
   const after = new Map(right.files.filter(({ loadedBytes }) => loadedBytes).map((file) => [file.path, file]))
   const changes = []
   for (const [path, file] of before) {
-    if (!after.has(path)) changes.push({ path, change: "removed" })
-    else if (after.get(path).fingerprint !== file.fingerprint || after.get(path).status !== file.status) changes.push({ path, change: "changed" })
+    const next = after.get(path)
+    if (!next) changes.push({ path, change: "removed" })
+    else if (next.fingerprint !== file.fingerprint || next.status !== file.status || next.loadedBytes !== file.loadedBytes) {
+      changes.push({ path, change: "changed" })
+    }
   }
   for (const path of after.keys()) if (!before.has(path)) changes.push({ path, change: "added" })
   return changes
+}
+
+function printFiles(snapshot) {
+  for (const file of snapshot.files) {
+    const detail = {
+      shadowed: `shadowed by ${file.blockedBy}`,
+      empty: "empty file",
+      "zero-budget": "project instruction budget is zero",
+      "budget-exhausted": "earlier files used the byte budget",
+      "blank-prefix": "only whitespace fits in the remaining budget",
+      "not-loaded": "missing from the startup preview",
+    }[file.reason] ?? `${file.loadedBytes}/${file.fileBytes} bytes`
+    console.log(`  ${file.status.padEnd(7)} ${file.path} · ${detail}`)
+  }
+  if (!snapshot.resolvedConfig) console.log("  Effective Codex configuration unavailable · source scan uses standard filenames")
+  if (snapshot.unattributedBytes) console.log(`  ${snapshot.unattributedBytes} preview bytes could not be matched to an on-disk file`)
+  if (snapshot.requiredPresent !== undefined) console.log(`  Required text ${snapshot.requiredPresent ? "present" : "missing"}`)
+}
+
+function printAudit(report) {
+  const label = report.preview === "codex-current-config" ? "Current Codex configuration" : "Clean Codex home"
+  const { directory, projectRoot, loadedDocumentBytes, budget, files } = report
+  console.log(`${label} · start ${directory} · project root ${projectRoot}`)
+  console.log(`${loadedDocumentBytes}${budget === null ? "" : `/${budget}`} instruction file bytes loaded`)
+  if (!files.length) console.log("  No instruction files found along the startup directory chain.")
+  printFiles(report)
 }
 
 function print(report) {
@@ -352,14 +407,7 @@ function print(report) {
   if (report.preview === "codex-current-config") console.log("Using current Codex configuration")
   for (const [label, snapshot] of [[labels[0], report.left], [labels[1], report.right]]) {
     console.log(`${label} ${snapshot.directory} · project root ${snapshot.projectRoot} · ${snapshot.projectBytes} bytes of project instructions`)
-    for (const file of snapshot.files) {
-      const size = file.loadedBytes ? ` · ${file.loadedBytes}/${file.fileBytes} bytes` : ""
-      const detail = file.blockedBy ? ` · shadowed by ${file.blockedBy}` : file.empty ? " · empty file" : size
-      console.log(`  ${file.status.padEnd(7)} ${file.path}${detail}`)
-    }
-    if (!snapshot.resolvedConfig) console.log("  Effective Codex configuration unavailable · source scan uses standard filenames")
-    if (snapshot.unattributedBytes) console.log(`  ${snapshot.unattributedBytes} preview bytes could not be matched to an on-disk file`)
-    if (snapshot.requiredPresent !== undefined) console.log(`  Required text ${snapshot.requiredPresent ? "present" : "missing"}`)
+    printFiles(snapshot)
   }
   console.log("\nProject instruction changes")
   for (const { path, change } of report.changes) console.log(`  ${{ added: "+", removed: "-", changed: "~" }[change]} ${path}`)
@@ -379,10 +427,15 @@ async function main() {
     return 0
   }
   const explaining = positionals[0] === "explain"
+  const auditing = positionals[0] === "audit"
   const comparingConfig = positionals[0] === "config-diff"
-  if (positionals.length !== 2 || (explaining || comparingConfig ? !positionals[1].trim() || values.require !== undefined
-    || (comparingConfig && values["current-config"])
-    : values.require === "" || values.from !== undefined)) throw new Error(usage)
+  if (positionals.length !== (auditing ? 1 : 2)) throw new Error(usage)
+  if (explaining || comparingConfig || auditing) {
+    if (values.require !== undefined || (!auditing && !positionals[1].trim()) ||
+      (comparingConfig && values["current-config"])) throw new Error(usage)
+  } else if (values.require === "" || values.from !== undefined) {
+    throw new Error(usage)
+  }
   const budget = values["max-bytes"]
   const maxBytes = budget === undefined ? null : Number(budget)
   if (maxBytes !== null && (!/^\d+$/.test(budget) || !Number.isSafeInteger(maxBytes))) {
@@ -396,15 +449,23 @@ async function main() {
     if (dirname(codexHome) !== tempRoot) throw new Error("Unable to create an isolated Codex home in the temporary folder.")
   }
   try {
+    const start = values.from ?? "."
+    if (auditing) {
+      const context = await projectContext(launcher, start, codexHome, maxBytes)
+      const snapshot = await inspect(launcher, context, codexHome, maxBytes)
+      const report = { version: 1, preview: codexHome ? "codex-clean-start" : "codex-current-config", ...snapshot }
+      if (values.json) console.log(JSON.stringify(report, null, 2))
+      else printAudit(report)
+      return 0
+    }
     if (explaining) {
-      const report = await explain(launcher, values.from ?? ".", codexHome, maxBytes, normalizedLines(positionals[1]))
+      const report = await explain(launcher, start, codexHome, maxBytes, normalizedLines(positionals[1]))
       if (values.json) console.log(JSON.stringify(report, null, 2))
       else printExplanation(report)
       return report.present ? 0 : 2
     }
     const requirement = comparingConfig ? positionals[1] : values.require
     const required = requirement === undefined ? undefined : normalizedLines(requirement)
-    const start = values.from ?? "."
     const rightHome = comparingConfig ? undefined : codexHome
     const leftContext = await projectContext(launcher, comparingConfig ? start : positionals[0], codexHome, maxBytes)
     const rightContext = await projectContext(launcher, comparingConfig ? start : positionals[1], rightHome, maxBytes)

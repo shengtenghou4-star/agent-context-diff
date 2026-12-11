@@ -36,6 +36,14 @@ Both runs used Codex CLI 0.171.0 on Windows. The [full recording](demo.txt) also
 
 ## Commands
 
+Run `audit` from a v0.5.0 source checkout to inspect all instruction files along one startup path. It reports the file bytes loaded, the effective budget, and which files were truncated, empty, shadowed, or skipped when the budget ran out.
+
+```sh
+node cli.mjs audit --from /path/to/repo --current-config
+```
+
+Add `--json` to process the report locally. An audit exits 0 when the preview runs successfully, including when it finds an omitted file. The byte counts refer to the original files, even if the budget cuts a UTF-8 character in the middle.
+
 `explain` checks the startup directory chain and searches tracked and unignored instruction files under the resolved root when that root is in Git. Its file list comes from the effective Codex configuration at the starting directory. It returns exit code 2 if the text is missing from the start, including when it verifies an alternative.
 
 If a rule is missing and there is an empty or whitespace-only `AGENTS.override.md` next to it, `explain` identifies the override. Move the override aside and rerun the command to verify whether it was masking the rule. [Codex issue #54755](https://github.com/openai/codex/issues/54755)

@@ -221,3 +221,59 @@ test("a fallback blocked by AGENTS.md never receives credit for identical text l
     { path: "api/AGENTS.md", line: 1, reason: "visible" },
   ])
 })
+
+test("audit accounts for UTF-8 truncation, empty overrides, and a shared byte budget", async (t) => {
+  const root = await fixture(t)
+  const middle = join(root, "packages")
+  const child = join(middle, "api")
+  const home = join(root, "codex-home")
+  await Promise.all([mkdir(child, { recursive: true }), mkdir(home)])
+  execFileSync("git", ["init", "-q"], { cwd: root })
+  const rule = "执行测试。"
+  const instruction = rule + "\n"
+  await Promise.all([
+    writeFile(join(root, "AGENTS.md"), instruction),
+    writeFile(join(middle, "AGENTS.override.md"), " \n"),
+    writeFile(join(middle, "AGENTS.md"), "Superseded package guard.\n"),
+    writeFile(join(child, "AGENTS.md"), "API test.\n"),
+    writeFile(join(home, "config.toml"), "project_doc_max_bytes = 4\n"),
+  ])
+  const env = { ...process.env, CODEX_HOME: home }
+  const args = ["--from", child, "--current-config"]
+  const { status, report } = await run(["audit", ...args], env)
+  assert.equal(status, 0)
+  assert.equal(report.directory, "packages/api")
+  assert.equal(report.budget, 4)
+  assert.equal(report.loadedDocumentBytes, 4)
+  assert.equal(report.unattributedBytes, 0)
+  assert.deepEqual(report.files.map(({ path, status, reason, loadedBytes }) => [path, status, reason, loadedBytes]), [
+    ["AGENTS.md", "partial", undefined, 4],
+    ["packages/AGENTS.override.md", "absent", "empty", 0],
+    ["packages/AGENTS.md", "absent", "shadowed", 0],
+    ["packages/api/AGENTS.md", "absent", "budget-exhausted", 0],
+  ])
+  assert.equal(JSON.stringify(report).includes(rule), false)
+
+  const explained = await run(["explain", rule, ...args], env)
+  assert.equal(explained.status, 2)
+  assert.deepEqual(explained.report.findings, [{
+    path: "AGENTS.md", line: 1, reason: "truncated", loadedBytes: 4, fileBytes: Buffer.byteLength(instruction),
+  }])
+})
+
+test("audit reports when only whitespace fits and verifies the next file still loads", async (t) => {
+  const root = await fixture(t)
+  const child = join(root, "api")
+  await mkdir(child)
+  execFileSync("git", ["init", "-q"], { cwd: root })
+  await Promise.all([
+    writeFile(join(root, "AGENTS.md"), "\r\n  Run root tests.\n"),
+    writeFile(join(child, "AGENTS.md"), "yes\n"),
+  ])
+  const { status, report } = await run(["audit", "--from", child, "--max-bytes", "4"])
+  assert.equal(status, 0)
+  assert.equal(report.unattributedBytes, 0)
+  assert.equal(report.loadedDocumentBytes, 4)
+  assert.equal(report.files[0].reason, "blank-prefix")
+  assert.equal(report.files[1].status, "full")
+})
