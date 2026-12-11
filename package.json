@@ -1,0 +1,10 @@
+{
+  "name": "agent-context-diff",
+  "version": "0.2.0",
+  "description": "Find why a project rule is missing from the native Codex startup preview.",
+  "type": "module",
+  "bin": { "agent-context-diff": "./cli.mjs" },
+  "files": ["cli.mjs", "README.md", "demo.txt"],
+  "engines": { "node": ">=22" },
+  "scripts": { "test": "node --test" }
+}

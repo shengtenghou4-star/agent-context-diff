@@ -1,0 +1,308 @@
+#!/usr/bin/env node
+import { execFile } from "node:child_process"
+import { createHash } from "node:crypto"
+import { mkdtemp, readFile, realpath, rm, stat } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { basename, delimiter, dirname, join, relative, resolve, sep } from "node:path"
+import { parseArgs, promisify } from "node:util"
+
+const usage = `Compare project instructions in two native Codex startup previews.
+Usage: agent-context-diff <left> <right> [--require <text>] [--max-bytes <bytes>] [--json] [--codex <executable>]
+       agent-context-diff explain <text> [--from <path>] [--max-bytes <bytes>] [--json] [--codex <executable>]
+Each position can be a directory or the path to an existing file.
+--require reports whether literal text reaches each preview and exits 2 if missing on the right.
+explain locates literal text in project instruction files and exits 2 if missing from the starting preview.
+--max-bytes passes a project instruction budget to both probes, including zero.
+--codex selects a different native Codex executable.
+Probes use a temporary, empty Codex home and do not submit a model request.`
+
+const execFileAsync = promisify(execFile)
+const documentNames = ["AGENTS.override.md", "AGENTS.md"]
+const documentSeparator = "\n\n"
+const projectHeader = /^# AGENTS\.md instructions for [^\r\n]+\r?\n\r?\n<INSTRUCTIONS>\r?\n/
+const closeInstructions = /\r?\n<\/INSTRUCTIONS>$/
+const normalizedLines = (text) => text.replaceAll("\r\n", "\n")
+
+async function fileInfo(path) {
+  try {
+    return await stat(path)
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return null
+    throw error
+  }
+}
+
+async function codexLauncher(override) {
+  if (override) return [resolve(override)]
+  if (process.platform !== "win32") return ["codex"]
+  for (const path of (process.env.PATH ?? "").split(delimiter).filter(Boolean)) {
+    const directory = path.replace(/^"|"$/g, "")
+    const exe = join(directory, "codex.exe")
+    if ((await fileInfo(exe))?.isFile()) return [exe]
+    if (!(await fileInfo(join(directory, "codex.cmd")))?.isFile()) continue
+    const modules = basename(directory).toLowerCase() === ".bin" ? dirname(directory) : join(directory, "node_modules")
+    const entry = join(modules, "@openai", "codex", "bin", "codex.js")
+    if ((await fileInfo(entry))?.isFile()) return [process.execPath, entry]
+  }
+  throw new Error("Could not find Codex. Install its CLI or pass --codex <path-to-codex.exe>.")
+}
+
+async function directoryOf(input) {
+  const path = await realpath(input)
+  const info = await stat(path)
+  if (info.isDirectory()) return path
+  if (info.isFile()) return dirname(path)
+  throw new Error("Expected a directory or an existing file as a starting path.")
+}
+
+async function gitRoot(cwd) {
+  try {
+    const { stdout } = await execFileAsync("git", ["rev-parse", "--show-toplevel"], { cwd, windowsHide: true, timeout: 5_000 })
+    return await realpath(stdout.trim())
+  } catch (error) {
+    if (typeof error.stderr === "string" && /not a git repository/i.test(error.stderr)) return cwd
+    throw new Error("Unable to find the Git project root. Check that Git is installed and can access the starting directory.")
+  }
+}
+
+function extractProjectText(stdout) {
+  let messages
+  try {
+    messages = JSON.parse(stdout)
+  } catch {
+    throw new Error("Codex did not return a JSON startup preview.")
+  }
+  if (!Array.isArray(messages)) throw new Error("This Codex startup preview format is unsupported.")
+  const blocks = []
+  for (const message of messages) {
+    if (!Array.isArray(message?.content)) continue
+    for (const part of message.content) {
+      if (part?.type !== "input_text" || typeof part.text !== "string" || !part.text.startsWith("# AGENTS.md instructions for ")) continue
+      const open = projectHeader.exec(part.text)
+      const close = closeInstructions.exec(part.text)
+      if (!open || !close) throw new Error("This Codex project instruction format is unsupported.")
+      blocks.push(part.text.slice(open[0].length, close.index))
+    }
+  }
+  return blocks.join(documentSeparator)
+}
+
+async function readDocuments(root, cwd) {
+  const folders = [root]
+  const child = relative(root, cwd)
+  if (child) {
+    for (const segment of child.split(sep)) folders.push(join(folders.at(-1), segment))
+  }
+  const documents = []
+  for (const directory of folders) {
+    for (const name of documentNames) {
+      const file = join(directory, name)
+      if (!(await fileInfo(file))?.isFile()) continue
+      const source = await readFile(file, "utf8")
+      if (source.trim()) documents.push({ path: relative(root, file).split(sep).join("/"), source })
+    }
+  }
+  return documents
+}
+
+function attribute(projectText, documents, required) {
+  let pending = projectText
+  const files = []
+  for (const { path, source } of documents) {
+    let loaded = ""
+    let status = "absent"
+    if (pending === source || pending.startsWith(source + documentSeparator)) {
+      loaded = source
+      status = "full"
+      pending = pending.slice(source.length + documentSeparator.length)
+    } else if (pending && source.startsWith(pending)) {
+      loaded = pending
+      status = "partial"
+      pending = ""
+    }
+    files.push({ path, status, loadedBytes: Buffer.byteLength(loaded), fileBytes: Buffer.byteLength(source),
+      ...(loaded && { fingerprint: createHash("sha256").update(loaded).digest("hex") }),
+      ...(required !== undefined && { requiredPresent: normalizedLines(loaded).includes(required) }) })
+  }
+  return { files, unattributedBytes: Buffer.byteLength(pending) }
+}
+
+async function inspect(launcher, input, codexHome, maxBytes, required) {
+  const cwd = await directoryOf(input)
+  const root = await gitRoot(cwd)
+  const args = [...launcher.slice(1), "debug", "prompt-input"]
+  if (maxBytes !== null) args.push("-c", `project_doc_max_bytes=${maxBytes}`)
+  let stdout
+  try {
+    ({ stdout } = await execFileAsync(launcher[0], args, {
+      cwd, env: { ...process.env, CODEX_HOME: codexHome }, encoding: "utf8", timeout: 25_000,
+      maxBuffer: 12 * 1024 * 1024, windowsHide: true,
+    }))
+  } catch (error) {
+    if (error.code === "ENOENT") throw new Error("Codex was not found. Install its CLI or use --codex.")
+    throw new Error("The Codex preview failed. Check that your Codex CLI supports `debug prompt-input` and can open the starting directory.")
+  }
+  const projectText = extractProjectText(stdout)
+  const matched = attribute(projectText, await readDocuments(root, cwd), required)
+  return {
+    directory: relative(root, cwd).split(sep).join("/") || ".", projectBytes: Buffer.byteLength(projectText), ...matched,
+    ...(required !== undefined && { requiredPresent: normalizedLines(projectText).includes(required) }),
+  }
+}
+
+async function findRule(root, required) {
+  let paths
+  try {
+    const patterns = documentNames.map((name) => `:(glob)**/${name}`)
+    const { stdout } = await execFileAsync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", ...patterns], {
+      cwd: root, windowsHide: true, timeout: 5_000,
+    })
+    paths = [...new Set(stdout.split("\0").filter(Boolean))].sort()
+  } catch (error) {
+    if (typeof error.stderr !== "string" || !/not a git repository/i.test(error.stderr)) {
+      throw new Error("Unable to list the project's instruction files.")
+    }
+    paths = documentNames
+  }
+  const matches = []
+  for (const path of paths) {
+    const file = join(root, path)
+    if (!(await fileInfo(file))?.isFile()) continue
+    const source = normalizedLines(await readFile(file, "utf8"))
+    const offset = source.indexOf(required)
+    if (offset >= 0) matches.push({ path, line: source.slice(0, offset).split("\n").length })
+  }
+  return matches
+}
+
+async function explain(launcher, input, codexHome, maxBytes, required) {
+  const cwd = await directoryOf(input)
+  const root = await gitRoot(cwd)
+  const start = await inspect(launcher, cwd, codexHome, maxBytes, required)
+  const matches = await findRule(root, required)
+  const previews = new Map([[start.directory, start]])
+  const findings = []
+
+  for (const match of matches) {
+    if (start.files.some((file) => file.path === match.path && file.requiredPresent)) {
+      findings.push({ ...match, reason: "visible" })
+      continue
+    }
+    const directory = dirname(match.path).split(sep).join("/")
+    let preview = previews.get(directory)
+    if (!preview) {
+      preview = await inspect(launcher, join(root, directory), codexHome, maxBytes, required)
+      previews.set(directory, preview)
+    }
+    const fileIndex = preview.files.findIndex(({ path }) => path === match.path)
+    const file = preview.files[fileIndex]
+    const overridePath = join(directory, "AGENTS.override.md").split(sep).join("/")
+    const override = basename(match.path) === "AGENTS.md" && preview.files.find(
+      ({ path, loadedBytes }) => path === overridePath && loadedBytes > 0,
+    )
+    if (file?.requiredPresent) findings.push({ ...match, reason: "other-directory", directory })
+    else if (override) findings.push({ ...match, reason: "overridden", by: override.path })
+    else if (file?.status === "partial") findings.push({ ...match, reason: "truncated", loadedBytes: file.loadedBytes, fileBytes: file.fileBytes })
+    else if (maxBytes === 0) findings.push({ ...match, reason: "zero-budget" })
+    else {
+      const earlier = fileIndex > 0 ? preview.files.slice(0, fileIndex) : []
+      const exhausted = earlier.some(({ status }) => status === "partial") ||
+        (maxBytes !== null && earlier.reduce((sum, { loadedBytes }) => sum + loadedBytes, 0) >= maxBytes)
+      findings.push({ ...match, reason: exhausted ? "budget-exhausted" : "not-loaded" })
+    }
+  }
+  return { version: 1, preview: "codex-clean-start", start: start.directory, present: start.requiredPresent, findings }
+}
+
+function printExplanation(report) {
+  console.log(`Start ${report.start} · rule ${report.present ? "present" : "missing"}`)
+  for (const { path, line, reason, directory, by, loadedBytes, fileBytes } of report.findings) {
+    const detail = {
+      visible: "loaded from this start",
+      "other-directory": `verified when starting in ${directory}`,
+      overridden: `shadowed by ${by}`,
+      truncated: `outside the loaded ${loadedBytes}/${fileBytes} bytes`,
+      "zero-budget": "project instruction budget is zero",
+      "budget-exhausted": "earlier instruction files used the available byte budget",
+      "not-loaded": "missing even when starting in the rule's directory",
+    }[reason]
+    console.log(`  ${path}:${line} · ${detail}`)
+  }
+  if (!report.findings.length) console.log("  No matching text found in the project's instruction files.")
+}
+
+function changesBetween(left, right) {
+  const before = new Map(left.files.filter(({ loadedBytes }) => loadedBytes).map((file) => [file.path, file]))
+  const after = new Map(right.files.filter(({ loadedBytes }) => loadedBytes).map((file) => [file.path, file]))
+  const changes = []
+  for (const [path, file] of before) {
+    if (!after.has(path)) changes.push({ path, change: "removed" })
+    else if (after.get(path).fingerprint !== file.fingerprint || after.get(path).status !== file.status) changes.push({ path, change: "changed" })
+  }
+  for (const path of after.keys()) if (!before.has(path)) changes.push({ path, change: "added" })
+  return changes
+}
+
+function print(report) {
+  for (const [label, snapshot] of [["Left", report.left], ["Right", report.right]]) {
+    console.log(`${label} ${snapshot.directory} · ${snapshot.projectBytes} bytes of project instructions`)
+    for (const file of snapshot.files) {
+      const size = file.loadedBytes ? ` · ${file.loadedBytes}/${file.fileBytes} bytes` : ""
+      console.log(`  ${file.status.padEnd(7)} ${file.path}${size}`)
+    }
+    if (snapshot.unattributedBytes) console.log(`  ${snapshot.unattributedBytes} preview bytes could not be matched to an on-disk file`)
+    if (snapshot.requiredPresent !== undefined) console.log(`  Required text ${snapshot.requiredPresent ? "present" : "missing"}`)
+  }
+  console.log("\nProject instruction changes")
+  for (const { path, change } of report.changes) console.log(`  ${{ added: "+", removed: "-", changed: "~" }[change]} ${path}`)
+  if (!report.changes.length && (report.left.unattributedBytes || report.right.unattributedBytes)) {
+    console.log("  No changes among the matched files")
+  } else if (!report.changes.length) console.log("  No changes")
+}
+
+async function main() {
+  const { positionals, values } = parseArgs({ allowPositionals: true, options: {
+    help: { type: "boolean", short: "h" }, codex: { type: "string" }, json: { type: "boolean" },
+    require: { type: "string" }, "max-bytes": { type: "string" }, from: { type: "string" },
+  } })
+  if (values.help) {
+    console.log(usage)
+    return 0
+  }
+  const explaining = positionals[0] === "explain"
+  if (positionals.length !== 2 || (explaining ? !positionals[1].trim() || values.require !== undefined
+    : values.require === "" || values.from !== undefined)) throw new Error(usage)
+  const budget = values["max-bytes"]
+  const maxBytes = budget === undefined ? null : Number(budget)
+  if (maxBytes !== null && (!/^\d+$/.test(budget) || !Number.isSafeInteger(maxBytes))) {
+    throw new Error("--max-bytes must be a nonnegative integer.")
+  }
+  const launcher = await codexLauncher(values.codex)
+  const tempRoot = await realpath(tmpdir())
+  const codexHome = await mkdtemp(join(tempRoot, "agent-context-diff-"))
+  if (dirname(codexHome) !== tempRoot) throw new Error("Unable to create an isolated Codex home in the temporary folder.")
+  try {
+    if (explaining) {
+      const report = await explain(launcher, values.from ?? ".", codexHome, maxBytes, normalizedLines(positionals[1]))
+      if (values.json) console.log(JSON.stringify(report, null, 2))
+      else printExplanation(report)
+      return report.present ? 0 : 2
+    }
+    const required = values.require === undefined ? undefined : normalizedLines(values.require)
+    const left = await inspect(launcher, positionals[0], codexHome, maxBytes, required)
+    const right = await inspect(launcher, positionals[1], codexHome, maxBytes, required)
+    const report = { version: 1, preview: "codex-clean-start", left, right, changes: changesBetween(left, right) }
+    if (values.json) console.log(JSON.stringify(report, null, 2))
+    else print(report)
+    return right.requiredPresent === false ? 2 : 0
+  } finally {
+    await rm(codexHome, { recursive: true, force: true, maxRetries: 3 })
+  }
+}
+
+try {
+  process.exitCode = await main()
+} catch (error) {
+  console.error(error.message)
+  process.exitCode = 1
+}

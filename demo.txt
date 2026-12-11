@@ -1,0 +1,16 @@
+Agent Context Diff 0.2.0
+Recorded native preview with Codex CLI 0.171.0 on Windows
+Project openai/codex at 50ee3c0e537f6b02f720cb90cfa6369841275239
+Rule just test -p codex-tui --lib ui_tree::visual_fixture_tests
+
+From the repository root
+Start . · rule missing
+  codex-rs/tui/src/ui_tree/AGENTS.md:20 · verified when starting in codex-rs/tui/src/ui_tree
+
+From the UI Tree directory
+Start codex-rs/tui/src/ui_tree · rule present
+  codex-rs/tui/src/ui_tree/AGENTS.md:20 · loaded from this start
+
+From the UI Tree directory with a 128-byte budget
+Start codex-rs/tui/src/ui_tree · rule missing
+  codex-rs/tui/src/ui_tree/AGENTS.md:20 · outside the loaded 128/3241 bytes
