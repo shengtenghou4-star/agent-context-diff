@@ -1,42 +1,36 @@
 # Agent Context Diff
 
-Find out why a line from `AGENTS.md` is missing from Codex's startup preview. Give it the exact line to locate its file, identify an override or a byte limit, and verify a starting directory that loads it. Compare a clean startup with your usual Codex configuration to check whether the difference comes from your local setup.
+Find out why an `AGENTS.md` rule is missing from Codex's startup preview. Diagnose one rule from your usual starting directory, or check which rules are present or absent across directories in CI.
 
 ## Install and run
 
 Run this from the directory where you normally open Codex. Replace the quoted example with the exact line you expected Codex to load. You'll need Node.js 22+, Git, and a Codex CLI that supports `debug prompt-input`.
 
 ```sh
-npm exec --yes --package="https://github.com/shengtenghou4-star/agent-context-diff/releases/download/v0.4.0/agent-context-diff-0.4.0.tgz" -- agent-context-diff explain "Run the API smoke test." --current-config
+npm exec --yes --package="https://github.com/shengtenghou4-star/agent-context-diff/releases/download/v0.7.0/agent-context-diff-0.7.0.tgz" -- agent-context-diff explain "Run the API smoke test." --current-config
 ```
 
 ## Real run
 
-In OpenAI's Codex repository, the `just test -p codex-tui --lib ui_tree::visual_fixture_tests` rule was missing from a repository-root start. The tool located it and confirmed that starting in the UI Tree directory loads it. [Source file](https://github.com/openai/codex/blob/50ee3c0e537f6b02f720cb90cfa6369841275239/codex-rs/tui/src/ui_tree/AGENTS.md)
+On OpenAI's Codex repository, the manifest expected the UI Tree fixture test rule to be absent at the repository root and present when starting in the UI Tree directory. Both checks passed with the default budget. Limiting the preview to 128 bytes caught the missing rule and returned exit code 2. [Source file](https://github.com/openai/codex/blob/50ee3c0e537f6b02f720cb90cfa6369841275239/codex-rs/tui/src/ui_tree/AGENTS.md)
 
 ```text
-Start . · rule missing
-  codex-rs/tui/src/ui_tree/AGENTS.md:20 · verified when starting in codex-rs/tui/src/ui_tree
+Default budget [exit 0]
+PASS . · UI Tree fixture test · absent
+PASS codex-rs/tui/src/ui_tree · UI Tree fixture test · present
+2/2 checks passed across 2 startup paths
 
-Start codex-rs/tui/src/ui_tree · rule present
-  codex-rs/tui/src/ui_tree/AGENTS.md:20 · loaded from this start
+128-byte budget [exit 2]
+PASS . · UI Tree fixture test · absent
+FAIL codex-rs/tui/src/ui_tree · UI Tree fixture test · expected present, observed absent
+1/2 checks passed across 2 startup paths
 ```
 
-With v0.4.0, a second run from `api/` reproduced a custom root marker and a fallback instruction file in a temporary project. The clean preview missed the rule. The current configuration loaded 43 bytes from `TEAM_GUIDE.md`, and `explain --current-config` traced the rule to line 2.
+Recorded with Codex CLI 0.171.0 on Windows. The [full recording](demo.txt) includes the file and line diagnosis, an empty override, and a verified fix for a byte limit.
 
-```text
-Clean Codex home api · project root api · 0 bytes of project instructions
-  Required text missing
-Current Codex home api · project root . · 43 bytes of project instructions
-  full    TEAM_GUIDE.md · 43/43 bytes
-  Required text present
-```
+## GitHub Actions
 
-Both runs used Codex CLI 0.171.0 on Windows. The [full recording](demo.txt) also shows the nested rule disappearing under a 128-byte limit and reproduces the empty override case.
-
-## Commands
-
-Run `check` from a v0.7.0 source checkout to verify startup rules in CI or before changing instructions. Save a JSON manifest with named literal text assertions. Each `from` path is resolved relative to the manifest. Several rules that share a starting directory use the same preview.
+Save the following as `instruction-checks.json` at your repository root. Replace `packages/api` and the quoted rule with values from your project. The `from` paths are relative to the manifest.
 
 ```json
 {
@@ -47,9 +41,33 @@ Run `check` from a v0.7.0 source checkout to verify startup rules in CI or befor
 }
 ```
 
-```sh
-node cli.mjs check instruction-checks.json --json
+Save the workflow as `.github/workflows/codex-instructions.yml`. The preview runs locally on the runner and needs no Codex sign-in or API key.
+
+```yaml
+name: Codex instruction check
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check-instructions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Check Codex startup rules
+        run: >-
+          npm exec --yes
+          --package=@openai/codex@0.171.0
+          --package=https://github.com/shengtenghou4-star/agent-context-diff/releases/download/v0.7.0/agent-context-diff-0.7.0.tgz
+          -- agent-context-diff check instruction-checks.json
 ```
+
+## Commands
 
 `check` exits 0 when every assertion passes, 2 for a rule mismatch, and 1 for an invalid manifest or preview error. Its report uses the assertion names from the manifest. It defaults to a clean Codex home and supports `--current-config` to check your usual configuration.
 
