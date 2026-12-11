@@ -1,7 +1,8 @@
 #!/usr/bin/env node
+import { isUtf8 } from "node:buffer"
 import { execFile, spawn } from "node:child_process"
 import { createHash } from "node:crypto"
-import { mkdtemp, readFile, realpath, rm, stat } from "node:fs/promises"
+import { lstat, mkdtemp, readFile, realpath, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { createInterface } from "node:readline"
@@ -9,7 +10,7 @@ import { parseArgs, promisify } from "node:util"
 
 const usage = `Compare project instructions in two native Codex startup previews.
 Usage: agent-context-diff <left> <right> [--require <text>] [--current-config]
-       agent-context-diff explain <text> [--from <path>] [--current-config]
+       agent-context-diff explain <text> [--from <path>] [--current-config] [--verify-budget]
        agent-context-diff config-diff <text> [--from <path>]
        agent-context-diff audit [--from <path>] [--current-config]
 Each position can be a directory or the path to an existing file.
@@ -19,6 +20,7 @@ config-diff compares a clean Codex home with your current home and exits 2 if th
 audit lists the instruction files in one startup, including empty, shadowed, and truncated files.
 --current-config uses your current Codex home for both preview and source diagnostics.
 --max-bytes passes a project instruction budget to both probes, including zero.
+--verify-budget reruns the starting preview with a budget calculated for the missing rule.
 --json prints a machine-readable report.
 --codex selects a different native Codex executable.
 Probes default to a temporary, empty Codex home. No model request is submitted.`
@@ -90,7 +92,7 @@ async function readConfig(launcher, cwd, codexHome) {
   child.stdin.on("error", () => lines.close())
 
   const send = (message) => child.stdin.write(JSON.stringify(message) + "\n")
-  send({ id: 1, method: "initialize", params: { clientInfo: { name: "agent-context-diff", version: "0.5.0" } } })
+  send({ id: 1, method: "initialize", params: { clientInfo: { name: "agent-context-diff", version: "0.6.0" } } })
   try {
     for await (const line of lines) {
       const message = JSON.parse(line)
@@ -131,6 +133,46 @@ async function markerRoot(cwd, markers) {
   return cwd
 }
 
+async function trustRepositoryRoot(cwd) {
+  try {
+    const checkout = await gitRoot(cwd)
+    const dotGit = join(checkout, ".git")
+    const marker = await fileInfo(dotGit)
+    if (marker?.isDirectory()) return checkout
+    if (!marker?.isFile() || (await lstat(dotGit)).isSymbolicLink()) return null
+
+    // A linked worktree inherits the main checkout's decision.
+    const { stdout } = await execFileAsync("git", ["worktree", "list", "--porcelain", "-z"], {
+      cwd, windowsHide: true, timeout: 5_000,
+    })
+    const worktrees = stdout.split("\0").filter((field) => field.startsWith("worktree ")).map((field) => field.slice(9))
+    if (worktrees.length < 2) return null
+    const containsCheckout = await Promise.all(worktrees.slice(1).map((path) => realpath(path).catch(() => null)))
+    if (!containsCheckout.includes(checkout)) return null
+    const main = await realpath(worktrees[0])
+    return (await fileInfo(join(main, ".git"))) ? main : null
+  } catch {
+    return null
+  }
+}
+
+async function projectTrust(cwd, projects) {
+  if (!projects || !Object.keys(projects).length) return null
+  const lookup = (path) => {
+    if (Object.hasOwn(projects, path)) return path
+    if (process.platform !== "win32") return undefined
+    const fold = (value) => value.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
+    return Object.keys(projects).sort().find((key) => fold(key) === fold(path))
+  }
+  let key = lookup(cwd)
+  if (!key) {
+    const repo = await trustRepositoryRoot(cwd)
+    if (repo) key = lookup(repo)
+  }
+  const level = key && projects[key]?.trust_level
+  return level === "trusted" || level === "untrusted" ? { level, key } : null
+}
+
 async function projectContext(launcher, input, codexHome, maxBytes) {
   const cwd = await directoryOf(input)
   const result = await readConfig(launcher, cwd, codexHome)
@@ -144,7 +186,8 @@ async function projectContext(launcher, input, codexHome, maxBytes) {
   const root = await markerRoot(cwd, localMarkers)
   const fallbacks = result.config.project_doc_fallback_filenames
   const names = [...new Set([...documentNames, ...(Array.isArray(fallbacks) ? fallbacks.filter(localName) : [])])]
-  return { cwd, root, names, budget: maxBytes ?? result.config.project_doc_max_bytes ?? 32 * 1024, resolvedConfig: true }
+  const trust = await projectTrust(cwd, result.config.projects)
+  return { cwd, root, names, budget: maxBytes ?? result.config.project_doc_max_bytes ?? 32 * 1024, resolvedConfig: true, trust }
 }
 
 function extractInstructions(stdout) {
@@ -193,7 +236,7 @@ async function readDocuments({ root, cwd, names }, base) {
   return documents
 }
 
-function attribute(projectText, documents, required, budget) {
+function attribute(projectText, documents, required, budget, blockedByTrust) {
   let pending = projectText
   let loadedDocumentBytes = 0
   const files = []
@@ -221,7 +264,8 @@ function attribute(projectText, documents, required, budget) {
     const empty = source && blank && (bytes.length === fileBytes || isBlank(source.toString("utf8")))
     let reason
     if (status === "absent") {
-      if (blockedBy) reason = "shadowed"
+      if (blockedByTrust) reason = "untrusted"
+      else if (blockedBy) reason = "shadowed"
       else if (empty) reason = "empty"
       else if (budget === 0) reason = "zero-budget"
       else if (remaining === 0) reason = "budget-exhausted"
@@ -256,7 +300,7 @@ async function previewInstructions(launcher, cwd, codexHome, maxBytes) {
 }
 
 async function inspect(launcher, context, codexHome, maxBytes, required, base = context.root) {
-  const { cwd, root, budget, resolvedConfig } = context
+  const { cwd, root, budget, resolvedConfig, trust } = context
   let { project: projectText } = await previewInstructions(launcher, cwd, codexHome, maxBytes)
   if (!codexHome && projectText) {
     const baseline = await previewInstructions(launcher, cwd, codexHome, 0)
@@ -266,10 +310,12 @@ async function inspect(launcher, context, codexHome, maxBytes, required, base = 
     }
     if (baseline.global) projectText = projectText.slice(prefix.length)
   }
-  const matched = attribute(projectText, await readDocuments(context, base), required, budget)
+  const blockedByTrust = trust?.level === "untrusted" && projectText === ""
+  const matched = attribute(projectText, await readDocuments(context, base), required, budget, blockedByTrust)
   return {
     directory: relativePath(base, cwd), projectRoot: relativePath(base, root), budget, resolvedConfig,
     projectBytes: Buffer.byteLength(projectText), ...matched,
+    ...(trust && { trust: { ...trust, blockedByTrust } }),
     ...(required !== undefined && { requiredPresent: normalizedLines(projectText).includes(required) }),
   }
 }
@@ -299,7 +345,32 @@ async function findRule({ root, names }, required, startFiles) {
   return matches
 }
 
-async function explain(launcher, input, codexHome, maxBytes, required) {
+async function verifyBudget(launcher, context, codexHome, start, required) {
+  if (start.requiredPresent || start.budget === null || start.trust?.blockedByTrust) return { status: "not-applicable" }
+  const literal = new RegExp(required.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replaceAll("\n", "\\r?\\n"))
+  let precedingBytes = 0
+  for (const file of start.files) {
+    if (file.blockedBy || file.empty) continue
+    const budgetRelated = file.status === "partial" || ["zero-budget", "budget-exhausted", "blank-prefix"].includes(file.reason)
+    if (budgetRelated) {
+      const source = await readFile(join(context.root, file.path)).catch(() => null)
+      const text = source && isUtf8(source) ? source.toString("utf8") : ""
+      const match = literal.exec(text)
+      if (match) {
+        const maxBytes = precedingBytes + Buffer.byteLength(text.slice(0, match.index + match[0].length))
+        if (maxBytes > start.budget) {
+          const checked = await inspect(launcher, { ...context, budget: maxBytes }, codexHome, maxBytes, required).catch(() => null)
+          const inFile = checked?.files.some(({ path, requiredPresent }) => path === file.path && requiredPresent)
+          return { status: inFile && checked.requiredPresent ? "verified" : "unverified", maxBytes, path: file.path }
+        }
+      }
+    }
+    precedingBytes += file.fileBytes
+  }
+  return { status: "not-applicable" }
+}
+
+async function explain(launcher, input, codexHome, maxBytes, required, checkingBudget) {
   const context = await projectContext(launcher, input, codexHome, maxBytes)
   const { root } = context
   const start = await inspect(launcher, context, codexHome, maxBytes, required)
@@ -323,6 +394,7 @@ async function explain(launcher, input, codexHome, maxBytes, required) {
     const file = preview.files[fileIndex]
     const override = file?.blockedBy && preview.files.find(({ path }) => path === file.blockedBy)
     if (file?.requiredPresent) findings.push({ ...match, reason: "other-directory", directory })
+    else if (file?.reason === "untrusted") findings.push({ ...match, reason: "untrusted", by: preview.trust.key })
     else if (override?.loadedBytes) findings.push({ ...match, reason: "overridden", by: override.path })
     else if (file?.status === "partial") findings.push({ ...match, reason: "truncated", loadedBytes: file.loadedBytes, fileBytes: file.fileBytes })
     else if (preview.budget === 0) findings.push({ ...match, reason: "zero-budget" })
@@ -337,12 +409,16 @@ async function explain(launcher, input, codexHome, maxBytes, required) {
     }
   }
   return { version: 1, preview: codexHome ? "codex-clean-start" : "codex-current-config",
-    start: start.directory, present: start.requiredPresent, resolvedConfig: start.resolvedConfig, findings }
+    start: start.directory, present: start.requiredPresent, resolvedConfig: start.resolvedConfig, findings,
+    ...(start.trust && { trust: start.trust }),
+    ...(checkingBudget && { budgetCheck: await verifyBudget(launcher, context, codexHome, start, required) }),
+  }
 }
 
 function printExplanation(report) {
   if (report.preview === "codex-current-config") console.log("Using current Codex configuration")
   console.log(`Start ${report.start} · rule ${report.present ? "present" : "missing"}`)
+  if (report.trust?.blockedByTrust) console.log(`  Project marked untrusted in Codex settings · ${report.trust.key}`)
   if (!report.resolvedConfig) console.log("  Effective Codex configuration unavailable · source scan uses standard filenames")
   for (const { path, line, reason, directory, by, loadedBytes, fileBytes } of report.findings) {
     const detail = {
@@ -354,11 +430,16 @@ function printExplanation(report) {
       "zero-budget": "project instruction budget is zero",
       "budget-exhausted": "earlier instruction files used the available byte budget",
       "blank-prefix": "the byte budget reaches only whitespace in this file",
+      untrusted: "project instructions omitted by the untrusted setting",
       "not-loaded": "missing even when starting in the rule's directory",
     }[reason]
     console.log(`  ${path}:${line} · ${detail}`)
   }
   if (!report.findings.length) console.log("  No matching source found among the scanned instruction files.")
+  const check = report.budgetCheck
+  if (check?.status === "verified") console.log(`  Verified with --max-bytes ${check.maxBytes} · loaded from ${check.path}`)
+  else if (check?.status === "unverified") console.log(`  A preview with --max-bytes ${check.maxBytes} could not verify the rule`)
+  else if (check) console.log("  No byte-budget fix found for this start.")
 }
 
 function changesBetween(left, right) {
@@ -377,6 +458,7 @@ function changesBetween(left, right) {
 }
 
 function printFiles(snapshot) {
+  if (snapshot.trust?.blockedByTrust) console.log(`  Project marked untrusted in Codex settings · ${snapshot.trust.key}`)
   for (const file of snapshot.files) {
     const detail = {
       shadowed: `shadowed by ${file.blockedBy}`,
@@ -384,6 +466,7 @@ function printFiles(snapshot) {
       "zero-budget": "project instruction budget is zero",
       "budget-exhausted": "earlier files used the byte budget",
       "blank-prefix": "only whitespace fits in the remaining budget",
+      untrusted: "project instructions omitted by the untrusted setting",
       "not-loaded": "missing from the startup preview",
     }[file.reason] ?? `${file.loadedBytes}/${file.fileBytes} bytes`
     console.log(`  ${file.status.padEnd(7)} ${file.path} · ${detail}`)
@@ -420,7 +503,7 @@ async function main() {
   const { positionals, values } = parseArgs({ allowPositionals: true, options: {
     help: { type: "boolean", short: "h" }, codex: { type: "string" }, json: { type: "boolean" },
     require: { type: "string" }, "max-bytes": { type: "string" }, from: { type: "string" },
-    "current-config": { type: "boolean" },
+    "current-config": { type: "boolean" }, "verify-budget": { type: "boolean" },
   } })
   if (values.help) {
     console.log(usage)
@@ -429,6 +512,7 @@ async function main() {
   const explaining = positionals[0] === "explain"
   const auditing = positionals[0] === "audit"
   const comparingConfig = positionals[0] === "config-diff"
+  if (values["verify-budget"] && !explaining) throw new Error("--verify-budget is available with explain.")
   if (positionals.length !== (auditing ? 1 : 2)) throw new Error(usage)
   if (explaining || comparingConfig || auditing) {
     if (values.require !== undefined || (!auditing && !positionals[1].trim()) ||
@@ -459,7 +543,7 @@ async function main() {
       return 0
     }
     if (explaining) {
-      const report = await explain(launcher, start, codexHome, maxBytes, normalizedLines(positionals[1]))
+      const report = await explain(launcher, start, codexHome, maxBytes, normalizedLines(positionals[1]), values["verify-budget"])
       if (values.json) console.log(JSON.stringify(report, null, 2))
       else printExplanation(report)
       return report.present ? 0 : 2

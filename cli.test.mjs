@@ -192,9 +192,12 @@ test("a trusted repository configuration overrides user fallback filenames and b
   ])
   const env = { ...process.env, CODEX_HOME: home }
   const args = ["explain", rule, "--from", child, "--current-config"]
-  const exhausted = await run(args, env)
+  const exhausted = await run([...args, "--verify-budget"], env)
   assert.equal(exhausted.status, 2)
   assert.deepEqual(exhausted.report.findings, [{ path: "api/LOCAL_GUIDE.md", line: 1, reason: "budget-exhausted" }])
+  assert.deepEqual(exhausted.report.budgetCheck, {
+    status: "verified", maxBytes: Buffer.byteLength(topRule + rule), path: "api/LOCAL_GUIDE.md",
+  })
   const visible = await run([...args, "--max-bytes", "1000"], env)
   assert.equal(visible.status, 0)
   assert.equal(visible.report.findings[0].reason, "visible")
@@ -229,8 +232,8 @@ test("audit accounts for UTF-8 truncation, empty overrides, and a shared byte bu
   const home = join(root, "codex-home")
   await Promise.all([mkdir(child, { recursive: true }), mkdir(home)])
   execFileSync("git", ["init", "-q"], { cwd: root })
-  const rule = "执行测试。"
-  const instruction = rule + "\n"
+  const rule = "执行测试。\n命令 `[api]`"
+  const instruction = rule.replaceAll("\n", "\r\n") + "\r\n"
   await Promise.all([
     writeFile(join(root, "AGENTS.md"), instruction),
     writeFile(join(middle, "AGENTS.override.md"), " \n"),
@@ -254,11 +257,14 @@ test("audit accounts for UTF-8 truncation, empty overrides, and a shared byte bu
   ])
   assert.equal(JSON.stringify(report).includes(rule), false)
 
-  const explained = await run(["explain", rule, ...args], env)
+  const explained = await run(["explain", rule, ...args, "--verify-budget"], env)
   assert.equal(explained.status, 2)
   assert.deepEqual(explained.report.findings, [{
     path: "AGENTS.md", line: 1, reason: "truncated", loadedBytes: 4, fileBytes: Buffer.byteLength(instruction),
   }])
+  assert.deepEqual(explained.report.budgetCheck, {
+    status: "verified", maxBytes: Buffer.byteLength(instruction.slice(0, -2)), path: "AGENTS.md",
+  })
 })
 
 test("audit reports when only whitespace fits and verifies the next file still loads", async (t) => {
@@ -276,4 +282,38 @@ test("audit reports when only whitespace fits and verifies the next file still l
   assert.equal(report.loadedDocumentBytes, 4)
   assert.equal(report.files[0].reason, "blank-prefix")
   assert.equal(report.files[1].status, "full")
+})
+
+test("an explicit untrusted project is distinguished from a byte limit and a cwd decision takes precedence", async (t) => {
+  const root = await fixture(t)
+  const project = join(root, "project")
+  const child = join(project, "api")
+  const home = join(root, "codex-home")
+  await Promise.all([mkdir(child, { recursive: true }), mkdir(home)])
+  execFileSync("git", ["init", "-q"], { cwd: project })
+  const rule = "Run the API contract tests."
+  const config = join(home, "config.toml")
+  const rootSetting = `[projects.${JSON.stringify(project)}]\ntrust_level = "untrusted"\n`
+  await Promise.all([
+    writeFile(join(project, "AGENTS.md"), rule + "\n"),
+    writeFile(config, rootSetting),
+  ])
+  const env = { ...process.env, CODEX_HOME: home }
+  const args = ["--from", child, "--current-config"]
+
+  const omitted = await run(["audit", ...args], env)
+  assert.equal(omitted.status, 0)
+  assert.deepEqual(omitted.report.trust, { level: "untrusted", key: project, blockedByTrust: true })
+  assert.equal(omitted.report.files[0].reason, "untrusted")
+  const diagnosis = await run(["explain", rule, "--verify-budget", ...args], env)
+  assert.equal(diagnosis.status, 2)
+  assert.deepEqual(diagnosis.report.findings, [{
+    path: "AGENTS.md", line: 1, reason: "untrusted", by: project,
+  }])
+  assert.deepEqual(diagnosis.report.budgetCheck, { status: "not-applicable" })
+
+  await writeFile(config, rootSetting + `\n[projects.${JSON.stringify(child)}]\ntrust_level = "trusted"\n`)
+  const loaded = await run(["audit", ...args], env)
+  assert.deepEqual(loaded.report.trust, { level: "trusted", key: child, blockedByTrust: false })
+  assert.equal(loaded.report.files[0].status, "full")
 })

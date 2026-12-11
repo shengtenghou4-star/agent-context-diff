@@ -86,3 +86,26 @@ Audit the OpenAI Codex UI Tree directory with --max-bytes 128
 Clean Codex home · start codex-rs/tui/src/ui_tree · project root .
 128/128 instruction file bytes loaded
   partial codex-rs/tui/src/ui_tree/AGENTS.md · 128/3241 bytes
+
+Agent Context Diff 0.6.0
+Recorded native preview with Codex CLI 0.171.0 on Windows
+
+Explain the OpenAI Codex UI Tree rule with --max-bytes 128 --verify-budget [exit 2]
+Start codex-rs/tui/src/ui_tree · rule missing
+  codex-rs/tui/src/ui_tree/AGENTS.md:20 · outside the loaded 128/3241 bytes
+  Verified with --max-bytes 3237 · loaded from codex-rs/tui/src/ui_tree/AGENTS.md
+
+One-byte control with --max-bytes 3236 [exit 2]
+Start codex-rs/tui/src/ui_tree · rule missing
+  codex-rs/tui/src/ui_tree/AGENTS.md:20 · outside the loaded 3236/3241 bytes
+
+Audit from api/ with the temporary project marked untrusted
+Current Codex configuration · start api · project root .
+0/32768 instruction file bytes loaded
+  Project marked untrusted in Codex settings · <fixture>\project
+  absent  AGENTS.md · project instructions omitted by the untrusted setting
+
+Audit from api/ with a more specific trusted entry for that directory
+Current Codex configuration · start api · project root .
+28/32768 instruction file bytes loaded
+  full    AGENTS.md · 28/28 bytes

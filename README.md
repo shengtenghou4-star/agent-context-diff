@@ -36,7 +36,7 @@ Both runs used Codex CLI 0.171.0 on Windows. The [full recording](demo.txt) also
 
 ## Commands
 
-Run `audit` from a v0.5.0 source checkout to inspect all instruction files along one startup path. It reports the file bytes loaded, the effective budget, and which files were truncated, empty, shadowed, or skipped when the budget ran out.
+Run `audit` from a v0.6.0 source checkout to inspect all instruction files along one startup path. It reports the file bytes loaded, the effective budget, and which files were truncated, empty, shadowed, or skipped when the budget ran out.
 
 ```sh
 node cli.mjs audit --from /path/to/repo --current-config
@@ -47,6 +47,14 @@ Add `--json` to process the report locally. An audit exits 0 when the preview ru
 `explain` checks the startup directory chain and searches tracked and unignored instruction files under the resolved root when that root is in Git. Its file list comes from the effective Codex configuration at the starting directory. It returns exit code 2 if the text is missing from the start, including when it verifies an alternative.
 
 If a rule is missing and there is an empty or whitespace-only `AGENTS.override.md` next to it, `explain` identifies the override. Move the override aside and rerun the command to verify whether it was masking the rule. [Codex issue #54755](https://github.com/openai/codex/issues/54755)
+
+For a budget-related omission, add `--verify-budget` to calculate a larger candidate limit and try it in a second startup preview. The report names the file and the verified limit. The override applies only to that preview.
+
+```sh
+node cli.mjs explain "Run the API smoke test." --from /path/to/repo --current-config --verify-budget
+```
+
+When Codex settings explicitly mark the project as untrusted and the preview omits all project instructions, `audit` and `explain` report the matching trust entry. Both commands preserve the trust setting. [Codex config reference](https://learn.chatgpt.com/docs/config-file/config-reference)
 
 Use `config-diff` to check the same rule and start directory against a clean Codex home and your current Codex home. The command shows how many bytes each preview loaded and returns exit code 2 when the current configuration omits the rule. Use `explain --current-config` for the file-level explanation with your usual configuration.
 
