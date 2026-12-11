@@ -14,3 +14,33 @@ Start codex-rs/tui/src/ui_tree · rule present
 From the UI Tree directory with a 128-byte budget
 Start codex-rs/tui/src/ui_tree · rule missing
   codex-rs/tui/src/ui_tree/AGENTS.md:20 · outside the loaded 128/3241 bytes
+
+Agent Context Diff 0.3.0
+Recorded native preview with Codex CLI 0.171.0 on Windows
+Temporary project with a 46-byte AGENTS.md
+Rule Run the API smoke test.
+Temporary Codex home with project_doc_max_bytes = 28 and the same rule in its personal AGENTS.md
+
+Compare current and clean Codex homes [exit 2]
+Clean Codex home . · 46 bytes of project instructions
+  full    AGENTS.md · 46/46 bytes
+  Required text present
+Current Codex home . · 28 bytes of project instructions
+  partial AGENTS.md · 28/46 bytes
+  Required text missing
+
+Project instruction changes
+  ~ AGENTS.md
+
+Explain with the current configuration [exit 2]
+Using current Codex configuration
+Start . · rule missing
+  AGENTS.md:2 · outside the loaded 28/46 bytes
+
+Explain with an empty override [exit 2]
+Start . · rule missing
+  AGENTS.md:2 · empty override AGENTS.override.md can block this rule · move it aside and rerun to check
+
+Explain after moving the override aside [exit 0]
+Start . · rule present
+  AGENTS.md:2 · loaded from this start

@@ -1,14 +1,16 @@
 # Agent Context Diff
 
-Find out why a line from `AGENTS.md` is missing from Codex's startup preview. Give it the exact line to locate its file, identify an override or a byte limit, and verify a starting directory that loads it.
+Find out why a line from `AGENTS.md` is missing from Codex's startup preview. Give it the exact line to locate its file, identify an override or a byte limit, and verify a starting directory that loads it. Compare a clean startup with your usual Codex configuration to check whether the difference comes from your local setup.
 
 ## Install and run
 
-Run this from your project with Node.js 22+, Git, and a Codex CLI that supports `debug prompt-input`. Replace the example text with a line from your `AGENTS.md`.
+Run the v0.2.0 release from your project with Node.js 22+, Git, and a Codex CLI that supports `debug prompt-input`. Replace the example text with a line from your `AGENTS.md`.
 
 ```sh
 npm exec --yes --package="https://github.com/shengtenghou4-star/agent-context-diff/releases/download/v0.2.0/agent-context-diff-0.2.0.tgz" -- agent-context-diff explain "Run the API smoke test."
 ```
+
+For the v0.3.0 configuration comparison and empty override diagnosis, run `node cli.mjs` from a v0.3.0 source checkout and pass `--from /path/to/repo`.
 
 ## Real run
 
@@ -28,6 +30,15 @@ The [full recording](demo.txt) also shows the same line disappearing under a 128
 
 `explain` searches the available tracked and unignored `AGENTS.md` and `AGENTS.override.md` files in the Git project. Outside Git it checks files in the starting directory. It returns exit code 2 if the text is missing from the start, including when it verifies an alternative.
 
+If a rule is missing and there is an empty or whitespace-only `AGENTS.override.md` next to it, `explain` identifies the override. Move the override aside and rerun the command to verify whether it was masking the rule. [Codex issue #54755](https://github.com/openai/codex/issues/54755)
+
+Use `config-diff` to check the same rule and start directory against a clean Codex home and your current Codex home. The command shows how many bytes each preview loaded and returns exit code 2 when the current configuration omits the rule. Use `explain --current-config` for the file-level explanation with your usual configuration.
+
+```sh
+node cli.mjs config-diff "Run the API smoke test." --from /path/to/repo
+node cli.mjs explain "Run the API smoke test." --from /path/to/repo --current-config
+```
+
 From a source checkout, pass `--from` to check another project. To compare startup previews side by side, pass two directories or existing files.
 
 ```sh
@@ -35,10 +46,12 @@ node cli.mjs explain "Run the API smoke test." --from /path/to/repo
 node cli.mjs /path/to/repo /path/to/repo/packages/api --require "Run the API smoke test."
 ```
 
-With `--require`, exit code 2 means the text is missing on the right. Both commands accept `--max-bytes 128` to preview a smaller instruction limit, `--json` for machine-readable results, and `--codex /path/to/codex` to select an executable.
+With `--require`, exit code 2 means the text is missing on the right. All commands accept `--max-bytes 128` to set a preview instruction limit, `--json` for machine-readable results, and `--codex /path/to/codex` to select an executable.
 
 ## What it checks
 
-The tool reads the JSON from Codex's local startup preview with a temporary, empty Codex home. It matches the observed project text to `AGENTS.override.md` and `AGENTS.md` and reports any bytes it cannot attribute. The results describe the project instructions visible at clean startup. [Codex preview command](https://learn.chatgpt.com/docs/developer-commands?surface=cli#codex-debug-prompt-input) · [Nested instruction discussion](https://github.com/openai/codex/issues/12115)
+The tool uses Codex's local startup preview and defaults to a temporary, empty Codex home. In current-configuration mode it measures project instructions separately from personal instructions. Both modes report rule presence, paths, and byte counts without printing the raw prompt or calling a model. [Codex preview command](https://learn.chatgpt.com/docs/developer-commands?surface=cli#codex-debug-prompt-input) · [Nested instruction discussion](https://github.com/openai/codex/issues/12115)
+
+The file trace matches visible text to `AGENTS.override.md` and `AGENTS.md` within the Git root, or within the starting directory outside Git. Codex can include rules from custom fallback filenames or project root markers outside that scan. Those rules still count as present when their text appears in the project preview, and unmatched text is shown as unattributed bytes.
 
 Run the native CLI regression test with `npm test`.
