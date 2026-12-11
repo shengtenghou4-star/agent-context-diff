@@ -126,3 +126,20 @@ PASS codex-rs/tui/src/ui_tree · UI Tree fixture test · present
 PASS . · UI Tree fixture test · absent
 FAIL codex-rs/tui/src/ui_tree · UI Tree fixture test · expected present, observed absent
 1/2 checks passed across 2 startup paths
+
+Agent Context Diff 0.8.0
+Recorded native preview with Codex CLI 0.171.0 on Windows
+Project openai/openai-agents-python, before and after PR 5565
+Source revision 86bd29878b30062757fdb4f32fb95eb8eccc7e36
+Destination revision 27c75c5f9c5fd957d28c04fb7e9eeacaad4630a9
+Same checkout path, default budget, clean Codex home, and shared literal uv run
+
+The manifest's single check for uv run passed at both revisions.
+
+Compare the two saved receipts [exit 2]
+Source . · project root . · Git 86bd29878b30 · clean Codex home
+Destination . · project root . · Git 27c75c5f9c5f · clean Codex home
+  ~ AGENTS.md · 32768/38241 bytes → 16627/16627 bytes
+Project startup instructions differ.
+
+Comparing the destination receipt against itself returned exit 0.

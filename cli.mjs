@@ -7,6 +7,7 @@ import { tmpdir } from "node:os"
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { createInterface } from "node:readline"
 import { parseArgs, promisify } from "node:util"
+import { changesBetween, compareReceipts, printHandoff, receiptKind } from "./receipts.mjs"
 
 const usage = `Compare project instructions in two native Codex startup previews.
 Usage: agent-context-diff <left> <right> [--require <text>] [--current-config]
@@ -14,12 +15,16 @@ Usage: agent-context-diff <left> <right> [--require <text>] [--current-config]
        agent-context-diff config-diff <text> [--from <path>]
        agent-context-diff audit [--from <path>] [--current-config]
        agent-context-diff check <manifest.json> [--current-config]
+       agent-context-diff receipt [--from <path>] [--current-config]
+       agent-context-diff handoff <source.json> <destination.json> [--json]
 Each position can be a directory or the path to an existing file.
 --require reports whether literal text reaches each preview and exits 2 if missing on the right.
 explain locates literal text in project instruction files and exits 2 if missing from the starting preview.
 config-diff compares a clean Codex home with your current home and exits 2 if the rule is missing with your configuration.
 audit lists the instruction files in one startup, including empty, shadowed, and truncated files.
 check evaluates a manifest of rules that should be present or absent and exits 2 on a mismatch.
+receipt writes the Git revision and startup instruction sources as portable JSON.
+handoff compares two saved receipts offline and exits 2 if startup instructions differ.
 --current-config uses your current Codex home for both preview and source diagnostics.
 --max-bytes passes a project instruction budget to both probes, including zero.
 --verify-budget reruns the starting preview with a budget calculated for the missing rule.
@@ -36,6 +41,7 @@ const projectSeparator = "\n\n--- project-doc ---\n\n"
 const normalizedLines = (text) => text.replaceAll("\r\n", "\n")
 const relativePath = (root, path) => relative(root, path).split(sep).join("/") || "."
 const isBlank = (text) => !/[^\p{White_Space}]/u.test(text)
+const fingerprintOf = (text) => createHash("sha256").update(text).digest("hex")
 
 async function fileInfo(path) {
   try {
@@ -69,12 +75,12 @@ async function directoryOf(input) {
   throw new Error("Expected a directory or an existing file as a starting path.")
 }
 
-async function gitRoot(cwd) {
+async function gitRoot(cwd, fallback = cwd) {
   try {
     const { stdout } = await execFileAsync("git", ["rev-parse", "--show-toplevel"], { cwd, windowsHide: true, timeout: 5_000 })
     return await realpath(stdout.trim())
   } catch (error) {
-    if (typeof error.stderr === "string" && /not a git repository/i.test(error.stderr)) return cwd
+    if (typeof error.stderr === "string" && /not a git repository/i.test(error.stderr)) return fallback
     throw new Error("Unable to find the Git project root. Check that Git is installed and can access the starting directory.")
   }
 }
@@ -94,7 +100,7 @@ async function readConfig(launcher, cwd, codexHome) {
   child.stdin.on("error", () => lines.close())
 
   const send = (message) => child.stdin.write(JSON.stringify(message) + "\n")
-  send({ id: 1, method: "initialize", params: { clientInfo: { name: "agent-context-diff", version: "0.7.0" } } })
+  send({ id: 1, method: "initialize", params: { clientInfo: { name: "agent-context-diff", version: "0.8.0" } } })
   try {
     for await (const line of lines) {
       const message = JSON.parse(line)
@@ -278,7 +284,7 @@ function attribute(projectText, documents, required, budget, blockedByTrust) {
       ...(reason && { reason }),
       ...(blockedBy && { blockedBy }),
       ...(empty && { empty: true }),
-      ...(loaded && { fingerprint: createHash("sha256").update(loaded).digest("hex") }),
+      ...(loaded && { fingerprint: fingerprintOf(loaded) }),
       ...(required !== undefined && { requiredPresent: normalizedLines(loaded).includes(required) }) })
   }
   return { files, loadedDocumentBytes, unattributedBytes: Buffer.byteLength(pending) }
@@ -321,9 +327,33 @@ async function inspect(launcher, context, codexHome, maxBytes, required, base = 
   const matched = attribute(projectText, await readDocuments(context, base), required, budget, blockedByTrust)
   return {
     directory: relativePath(base, cwd), projectRoot: relativePath(base, root), budget, resolvedConfig,
-    projectBytes: Buffer.byteLength(projectText), ...matched,
+    projectBytes: Buffer.byteLength(projectText), projectFingerprint: fingerprintOf(projectText), ...matched,
     ...(trust && { trust: { ...trust, blockedByTrust } }),
     ...(required !== undefined && { requiredPresent: normalizedLines(projectText).includes(required) }),
+  }
+}
+
+async function gitRevision(cwd) {
+  try {
+    const { stdout } = await execFileAsync("git", ["rev-parse", "--verify", "HEAD"], { cwd, windowsHide: true, timeout: 5_000 })
+    return stdout.trim()
+  } catch {
+    return null
+  }
+}
+
+async function captureReceipt(launcher, input, codexHome, maxBytes) {
+  const context = await projectContext(launcher, input, codexHome, maxBytes)
+  const checkout = await gitRoot(context.cwd, null).catch(() => null)
+  const revision = checkout ? await gitRevision(context.cwd) : null
+  const snapshot = await inspect(launcher, context, codexHome, maxBytes, undefined, checkout ?? context.root)
+  if (checkout && revision !== await gitRevision(context.cwd)) {
+    throw new Error("The Git revision changed during capture. Run receipt again.")
+  }
+  const { directory, projectRoot, budget, resolvedConfig, projectFingerprint, unattributedBytes, files } = snapshot
+  return {
+    kind: receiptKind, version: 1, preview: codexHome ? "codex-clean-start" : "codex-current-config",
+    revision, directory, projectRoot, budget, resolvedConfig, projectFingerprint, unattributedBytes, files,
   }
 }
 
@@ -536,21 +566,6 @@ function printExplanation(report) {
   else if (check) console.log("  No byte-budget fix found for this start.")
 }
 
-function changesBetween(left, right) {
-  const before = new Map(left.files.filter(({ loadedBytes }) => loadedBytes).map((file) => [file.path, file]))
-  const after = new Map(right.files.filter(({ loadedBytes }) => loadedBytes).map((file) => [file.path, file]))
-  const changes = []
-  for (const [path, file] of before) {
-    const next = after.get(path)
-    if (!next) changes.push({ path, change: "removed" })
-    else if (next.fingerprint !== file.fingerprint || next.status !== file.status || next.loadedBytes !== file.loadedBytes) {
-      changes.push({ path, change: "changed" })
-    }
-  }
-  for (const path of after.keys()) if (!before.has(path)) changes.push({ path, change: "added" })
-  return changes
-}
-
 function printFiles(snapshot) {
   if (snapshot.trust?.blockedByTrust) console.log(`  Project marked untrusted in Codex settings · ${snapshot.trust.key}`)
   for (const file of snapshot.files) {
@@ -603,14 +618,23 @@ async function main() {
     console.log(usage)
     return 0
   }
+  if (positionals[0] === "handoff") {
+    if (positionals.length !== 3 || Object.keys(values).some((name) => name !== "json")) throw new Error(usage)
+    const report = await compareReceipts(positionals[1], positionals[2])
+    if (values.json) console.log(JSON.stringify(report, null, 2))
+    else printHandoff(report)
+    return { same: 0, different: 2, inconclusive: 1 }[report.status]
+  }
   const explaining = positionals[0] === "explain"
   const auditing = positionals[0] === "audit"
+  const capturing = positionals[0] === "receipt"
   const checking = positionals[0] === "check"
   const comparingConfig = positionals[0] === "config-diff"
   if (values["verify-budget"] && !explaining) throw new Error("--verify-budget is available with explain.")
-  if (positionals.length !== (auditing ? 1 : 2)) throw new Error(usage)
-  if (explaining || comparingConfig || auditing || checking) {
-    if (values.require !== undefined || (!auditing && !positionals[1].trim()) ||
+  const singleStart = auditing || capturing
+  if (positionals.length !== (singleStart ? 1 : 2)) throw new Error(usage)
+  if (explaining || comparingConfig || singleStart || checking) {
+    if (values.require !== undefined || (!singleStart && !positionals[1].trim()) ||
       (comparingConfig && values["current-config"]) || (checking && values.from !== undefined)) throw new Error(usage)
   } else if (values.require === "" || values.from !== undefined) {
     throw new Error(usage)
@@ -629,6 +653,11 @@ async function main() {
   }
   try {
     const start = values.from ?? "."
+    if (capturing) {
+      const receipt = await captureReceipt(launcher, start, codexHome, maxBytes)
+      console.log(JSON.stringify(receipt, null, 2))
+      return 0
+    }
     if (checking) {
       const report = await checkManifest(launcher, positionals[1], codexHome, maxBytes)
       if (values.json) console.log(JSON.stringify(report, null, 2))

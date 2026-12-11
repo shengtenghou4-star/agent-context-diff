@@ -10,7 +10,7 @@ const cli = fileURLToPath(new URL("./cli.mjs", import.meta.url))
 
 async function run(args, env = process.env) {
   const executable = process.env.AGENT_CONTEXT_DIFF_TEST_CODEX
-  const command = executable && !args.includes("--codex") ? [cli, ...args, "--codex", executable] : [cli, ...args]
+  const command = executable && args[0] !== "handoff" && !args.includes("--codex") ? [cli, ...args, "--codex", executable] : [cli, ...args]
   return new Promise((resolve, reject) => {
     execFile(process.execPath, [...command, "--json"], { env, timeout: 60_000 }, (error, stdout, stderr) => {
       if (error && error.code !== 2 && !(error.code === 1 && stdout)) return reject(new Error(stderr || error.message))
@@ -375,4 +375,74 @@ test("a failed native check cannot satisfy an absence assertion", async (t) => {
 
   await writeFile(manifest, JSON.stringify({ checks: [{ from: ".", present: ["Internal check."] }] }))
   await assert.rejects(run(["check", manifest]), /must give present rules as an object/)
+})
+
+test("portable receipts identify changes in the working tree even when the Git revision stays the same", async (t) => {
+  const root = await fixture(t)
+  const checkout = join(root, "checkout")
+  const child = join(checkout, "api")
+  await mkdir(child, { recursive: true })
+  execFileSync("git", ["init", "-q"], { cwd: checkout })
+  const privateLine = "A private instruction."
+  const file = join(checkout, "AGENTS.md")
+  await writeFile(file, privateLine + "\n")
+  execFileSync("git", ["add", "--", "AGENTS.md"], { cwd: checkout })
+  execFileSync("git", ["-c", "user.name=Agent Context Diff Test", "-c", "user.email=test@example.invalid",
+    "commit", "--no-gpg-sign", "-qm", "Record original instruction"], { cwd: checkout })
+  const expectedRevision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: checkout, encoding: "utf8" }).trim()
+  await writeFile(join(child, "AGENTS.md"), "Run API tests.\n")
+
+  const capture = async (from, name) => {
+    const result = await run(["receipt", "--from", from])
+    assert.equal(result.status, 0)
+    const path = join(root, name)
+    await writeFile(path, JSON.stringify(result.report))
+    return { path, report: result.report }
+  }
+  const before = await capture(checkout, "before.json")
+  const nested = await capture(child, "nested.json")
+  assert.equal(before.report.revision, expectedRevision)
+  assert.equal(nested.report.revision, expectedRevision)
+  assert.equal(nested.report.directory, "api")
+  assert.equal(JSON.stringify(nested.report).includes(privateLine), false)
+  assert.equal(JSON.stringify(nested.report).includes(checkout.replaceAll("\\", "\\\\")), false)
+
+  const offline = { ...process.env, PATH: "" }
+  const same = await run(["handoff", before.path, before.path], offline)
+  assert.equal(same.status, 0)
+  assert.equal(same.report.status, "same")
+
+  const moved = await run(["handoff", before.path, nested.path], offline)
+  assert.equal(moved.status, 2)
+  assert.deepEqual(moved.report.changes.map(({ path, change }) => ({ path, change })), [
+    { path: "api/AGENTS.md", change: "added" },
+  ])
+
+  await writeFile(file, "B private instruction.\n")
+  const edited = await capture(checkout, "edited.json")
+  const comparison = await run(["handoff", before.path, edited.path], offline)
+  assert.equal(comparison.status, 2)
+  assert.equal(comparison.report.source.revision, comparison.report.destination.revision)
+  assert.equal(comparison.report.textChanged, true)
+  assert.equal(comparison.report.changes[0].path, "AGENTS.md")
+  assert.equal(comparison.report.changes[0].change, "changed")
+  assert.equal(comparison.report.changes[0].before.loadedBytes, comparison.report.changes[0].after.loadedBytes)
+})
+
+test("an incomplete receipt cannot certify a matching instruction chain", async (t) => {
+  const root = await fixture(t)
+  const { report } = await run(["receipt", "--from", root])
+  const complete = join(root, "complete.json")
+  const incomplete = join(root, "incomplete.json")
+  await Promise.all([
+    writeFile(complete, "\uFEFF" + JSON.stringify(report), "utf16le"),
+    writeFile(incomplete, JSON.stringify({ ...report, unattributedBytes: 1 })),
+  ])
+  const result = await run(["handoff", complete, incomplete])
+  assert.equal(result.status, 1)
+  assert.equal(result.report.status, "inconclusive")
+  assert.equal(result.report.attributionComplete, false)
+
+  await writeFile(incomplete, JSON.stringify({ ...report, version: 2 }))
+  await assert.rejects(run(["handoff", complete, incomplete]), /Unsupported or incomplete receipt/)
 })

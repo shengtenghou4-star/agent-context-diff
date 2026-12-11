@@ -69,6 +69,18 @@ jobs:
 
 ## Commands
 
+`receipt` and `handoff` in the v0.8.0 source checkout compare the project instructions seen at two fresh starts. Save a JSON receipt in each checkout or environment, then compare the files offline.
+
+```sh
+node cli.mjs receipt --from /path/to/source --current-config > source.json
+node cli.mjs receipt --from /path/to/destination --current-config > destination.json
+node cli.mjs handoff source.json destination.json
+```
+
+Each receipt records Git HEAD, checkout-relative instruction paths, byte counts, and fingerprints of the startup text. It includes rules from the working tree, including local edits. The JSON omits instruction text and uses paths relative to the checkout or to the resolved project root outside Git. Capture both sides with the same configuration mode to compare how each environment starts.
+
+`handoff` exits 0 when the captured project instructions and matched sources agree, 2 when they differ, and 1 when the receipts are invalid or lack enough information to certify a match. The Git revision provides context even when the rules match. Fingerprints reflect the exact preview text, including line endings.
+
 `check` exits 0 when every assertion passes, 2 for a rule mismatch, and 1 for an invalid manifest or preview error. Its report uses the assertion names from the manifest. It defaults to a clean Codex home and supports `--current-config` to check your usual configuration.
 
 Run `audit` to inspect all instruction files along one startup path. It reports the file bytes loaded, the effective budget, and which files were truncated, empty, shadowed, or skipped when the budget ran out.
