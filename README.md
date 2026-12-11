@@ -4,13 +4,11 @@ Find out why a line from `AGENTS.md` is missing from Codex's startup preview. Gi
 
 ## Install and run
 
-Run the v0.2.0 release from your project with Node.js 22+, Git, and a Codex CLI that supports `debug prompt-input`. Replace the example text with a line from your `AGENTS.md`.
+Run this from the directory where you normally open Codex. Replace the quoted example with the exact line you expected Codex to load. You'll need Node.js 22+, Git, and a Codex CLI that supports `debug prompt-input`.
 
 ```sh
-npm exec --yes --package="https://github.com/shengtenghou4-star/agent-context-diff/releases/download/v0.2.0/agent-context-diff-0.2.0.tgz" -- agent-context-diff explain "Run the API smoke test."
+npm exec --yes --package="https://github.com/shengtenghou4-star/agent-context-diff/releases/download/v0.4.0/agent-context-diff-0.4.0.tgz" -- agent-context-diff explain "Run the API smoke test." --current-config
 ```
-
-For configuration comparison, empty overrides, and custom instruction filenames, run `node cli.mjs` from a v0.4.0 source checkout and pass `--from /path/to/repo`.
 
 ## Real run
 
@@ -24,7 +22,17 @@ Start codex-rs/tui/src/ui_tree · rule present
   codex-rs/tui/src/ui_tree/AGENTS.md:20 · loaded from this start
 ```
 
-The [full recording](demo.txt) also shows the same line disappearing under a 128-byte instruction limit and a custom-root preview resolving a rule to `TEAM_GUIDE.md:2`. It was captured with Codex CLI 0.171.0 on Windows.
+With v0.4.0, a second run from `api/` reproduced a custom root marker and a fallback instruction file in a temporary project. The clean preview missed the rule. The current configuration loaded 43 bytes from `TEAM_GUIDE.md`, and `explain --current-config` traced the rule to line 2.
+
+```text
+Clean Codex home api · project root api · 0 bytes of project instructions
+  Required text missing
+Current Codex home api · project root . · 43 bytes of project instructions
+  full    TEAM_GUIDE.md · 43/43 bytes
+  Required text present
+```
+
+Both runs used Codex CLI 0.171.0 on Windows. The [full recording](demo.txt) also shows the nested rule disappearing under a 128-byte limit and reproduces the empty override case.
 
 ## Commands
 
