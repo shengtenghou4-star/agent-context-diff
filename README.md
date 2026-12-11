@@ -2,6 +2,10 @@
 
 See which project instructions reach Codex at startup. Diagnose a missing `AGENTS.md` rule, compare instructions across a checkout and a worktree, or check rule visibility in CI.
 
+![Same commit, different Codex rules. A local AGENTS.override.md is missing in a linked worktree. The comparison exits 2, then exits 0 after the same override is added there.](examples/worktree/worktree.gif)
+
+**[Compare your own checkout and worktree](#receipt-and-handoff)** · [Replay the demo with Node.js alone](#replay-the-worktree-demo)
+
 ## Install and run
 
 Run this from the directory where you normally open Codex. Replace the quoted example with the exact line you expected Codex to load. You'll need Node.js 22+, Git, and a Codex CLI that supports `debug prompt-input`.
@@ -23,6 +27,19 @@ npm exec --yes --package="https://github.com/shengtenghou4-star/agent-context-di
 A receipt records Git HEAD, instruction paths, loaded byte counts, and fingerprints of the visible text. It captures local edits and stores checkout-relative paths. Capture both sides with the same configuration mode. Fingerprints reflect the exact preview text, including line endings.
 
 `handoff` reads the two JSON files and reports added, removed, or changed instruction sources. It exits 0 when the captured project instructions and matched sources agree, 2 when they differ, and 1 for invalid receipts or an inconclusive comparison.
+
+## Replay the worktree demo
+
+Both directories were at [the same OpenAI Agents SDK commit](https://github.com/openai/openai-agents-python/commit/86bd29878b30062757fdb4f32fb95eb8eccc7e36). The previews matched until I added a local `AGENTS.override.md` containing “Run the API smoke test before push.” only to the main checkout. The linked worktree still loaded the first 32,768 bytes of `AGENTS.md` and missed that rule. I added the same override to the worktree and captured a fresh preview. The two matched again.
+
+Run these from a clone of this repository with Node.js 22+. The commands compare [saved receipts](examples/worktree) offline. The first exits 2 for the missing override. The second exits 0 for the restored rule.
+
+```sh
+node cli.mjs handoff examples/worktree/checkout.json examples/worktree/worktree.json
+node cli.mjs handoff examples/worktree/checkout.json examples/worktree/restored.json
+```
+
+The animation summarizes a controlled test with Codex CLI 0.171.0 on Windows, a clean Codex home and a standard Git worktree. The tool only reports differences. Review any override before copying it because it can replace the instructions in the same directory's `AGENTS.md`.
 
 ## Real run
 

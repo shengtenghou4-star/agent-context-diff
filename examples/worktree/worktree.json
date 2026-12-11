@@ -1,0 +1,21 @@
+{
+  "kind": "agent-context-diff-receipt",
+  "version": 1,
+  "preview": "codex-clean-start",
+  "revision": "86bd29878b30062757fdb4f32fb95eb8eccc7e36",
+  "directory": ".",
+  "projectRoot": ".",
+  "budget": 32768,
+  "resolvedConfig": true,
+  "projectFingerprint": "c3d1b46ebed8727dcaaf67c596841d6852a12948624c261c286cb43ad5e50c8f",
+  "unattributedBytes": 0,
+  "files": [
+    {
+      "path": "AGENTS.md",
+      "status": "partial",
+      "loadedBytes": 32768,
+      "fileBytes": 38241,
+      "fingerprint": "c3d1b46ebed8727dcaaf67c596841d6852a12948624c261c286cb43ad5e50c8f"
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "kind": "agent-context-diff-receipt",
+  "version": 1,
+  "preview": "codex-clean-start",
+  "revision": "86bd29878b30062757fdb4f32fb95eb8eccc7e36",
+  "directory": ".",
+  "projectRoot": ".",
+  "budget": 32768,
+  "resolvedConfig": true,
+  "projectFingerprint": "715924699fbea8e938480735e0467e8f1cea4a814405e5f649bef2c47e092f31",
+  "unattributedBytes": 0,
+  "files": [
+    {
+      "path": "AGENTS.override.md",
+      "status": "full",
+      "loadedBytes": 35,
+      "fileBytes": 35,
+      "fingerprint": "715924699fbea8e938480735e0467e8f1cea4a814405e5f649bef2c47e092f31"
+    },
+    {
+      "path": "AGENTS.md",
+      "status": "absent",
+      "loadedBytes": 0,
+      "fileBytes": 38241,
+      "reason": "shadowed",
+      "blockedBy": "AGENTS.override.md"
+    }
+  ]
+}
