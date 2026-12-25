@@ -1,0 +1,37 @@
+name: Hugging Face Space
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: hf-static-space
+  cancel-in-progress: false
+jobs:
+  static:
+    if: github.repository == 'shengtenghou4-star/agent-context-diff' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Build and validate allowlisted files
+        run: |
+          python3 .hf/build.py hf-site
+      - name: Report pending authorization
+        if: vars.HF_OWNER == ''
+        run: echo "Static build only. Configure an HF_SPACE_WRITE secret and HF_OWNER variable to publish." >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish this Space
+        if: vars.HF_OWNER != ''
+        uses: huggingface/hub-sync@0a256d5f9129c1073dcd6ed93daf1a501cf98462 # v0.4.0
+        with:
+          github_repo_id: ${{ github.repository }}
+          huggingface_repo_id: ${{ vars.HF_OWNER }}/agent-context-diff
+          hf_token: ${{ secrets.HF_SPACE_WRITE }}
+          subdirectory: hf-site
+          repo_type: space
+          space_sdk: static
+          private: "false"
+          delete_removed: "false"

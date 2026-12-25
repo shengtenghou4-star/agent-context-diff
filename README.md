@@ -1,5 +1,7 @@
 # Agent Context Diff
 
+[Hugging Face · Browser demo](https://huggingface.co/spaces/shengtenghou4/agent-context-diff)
+
 See which project instructions reach Codex at startup. Diagnose a missing `AGENTS.md` rule, compare instructions across a checkout and a worktree, or check rule visibility in CI.
 
 ![Same commit, different Codex rules. A local AGENTS.override.md is missing in a linked worktree. The comparison exits 2, then exits 0 after the same override is added there.](examples/worktree/worktree.gif)
